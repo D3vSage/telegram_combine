@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { useTaskStop } from "@/lib/useTaskStop";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { I18nProvider } from "@/i18n";
@@ -70,6 +72,44 @@ async function checkProxyScope(Page) {
   delete window.__TAURI_INTERNALS__;
 }
 
+function StopProbe() {
+  const [running, setRunning] = useState(true);
+  const { handleStop, setTaskId } = useTaskStop(running, setRunning);
+  return <><button onClick={handleStop}>stop</button><button onClick={() => setTaskId("sample")}>id</button>
+    <output>{running ? "busy" : "closed"}</output></>;
+}
+
+async function checkStop() {
+  current = "stop before admission";
+  let attempts = 0;
+  let status = "Stopping";
+  window.__TAURI_INTERNALS__ = { invoke: async (name, args) => {
+    if (name === "set_locale") return;
+    if (name === "stop_task" && args.taskId === "sample") {
+      attempts++;
+      if (attempts === 1) throw new Error("offline");
+      return true;
+    }
+    if (name === "get_task_queue") return [{ id: "sample", status }];
+    throw new Error("unexpected command " + name);
+  }};
+  show(StopProbe);
+  button("stop").click();
+  await tick();
+  check(!attempts && container.textContent.includes("busy"), "premature stop");
+  button("id").click();
+  await waitFor(() => attempts === 1, "deferred stop");
+  await tick();
+  check(container.textContent.includes("busy"), "IPC failure reported as stopped");
+  button("stop").click();
+  await waitFor(() => attempts === 2, "retry");
+  check(container.textContent.includes("busy"), "stopping is still active");
+  status = "Stopped";
+  await waitFor(() => container.textContent.includes("closed"), "stop confirmation");
+  close();
+  delete window.__TAURI_INTERNALS__;
+}
+
 async function run() {
   const pages = { Dashboard };
   for (const name of __PAGES__) pages[name] = modules["../src/components/" + name + ".tsx"][name];
@@ -84,7 +124,8 @@ async function run() {
     }
   }
   await checkProxyScope(pages.ProxySettings);
+  await checkStop();
   check(!errors.length, errors.join(", "));
-  report.textContent = "PASS " + Object.keys(pages).length + " screens opened twice with empty data, proxy removal scoped to selection";
+  report.textContent = "PASS " + Object.keys(pages).length + " screens opened twice with empty data, proxy scope and stop confirmation";
 }
 run().catch(error => { report.textContent = "FAIL " + String(error); });
