@@ -1,3 +1,4 @@
+import { useI18n } from "@/i18n";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -445,10 +446,33 @@ export function AccountsPage() {
     }
   };
 
+  type Review = { same_user: string[][]; same_session: string[][]; files: Record<string, string[]>; trash: string[] };
+  const [review, setReview] = useState<Review | null>(null);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const ru = useI18n().locale === "ru";
+  const inspect = async () => {
+    setReviewBusy(true);
+    try { setReview(await invoke<Review>("review_accounts")); }
+    catch (e) { toast.error(String(e)); }
+    finally { setReviewBusy(false); }
+  };
+  const recycle = async (ids: string[], restore = false) => {
+    setReviewBusy(true);
+    try {
+      const result = await invoke<{ moved: number; errors: string[] }>(
+        restore ? "restore_account" : "delete_accounts", restore ? { id: ids[0] } : { ids });
+      const msg = (ru ? "Перемещено " : "Moved ") + result.moved + "/" + ids.length;
+      if (result.errors.length) toast.error(msg, { description: result.errors.join(" · "), duration: Infinity, closeButton: true });
+      else toast.success(msg);
+      if (review) await inspect();
+    } catch (e) { toast.error(String(e)); }
+    finally { setReviewBusy(false); }
+  };
+
   const handleDeleteAccounts = async () => {
     if (IS_DEV) return;
     const ids = Array.from(selected);
-    await invoke("delete_accounts", { ids });
+    await recycle(ids);
     setDeleteConfirm(false);
     setSelected(new Set());
     await refreshAccounts();
@@ -497,7 +521,7 @@ export function AccountsPage() {
 
   const confirmDeleteOne = async () => {
     if (IS_DEV || !deleteOneId) return;
-    await invoke("delete_accounts", { ids: [deleteOneId] });
+    await recycle([deleteOneId]);
     setDeleteOneId(null);
     await refreshAccounts();
   };
@@ -600,6 +624,30 @@ export function AccountsPage() {
         <StatBlock icon={ShieldCheck} label={t("accounts.noRestrictions")} value={stats.clean} />
         <StatBlock icon={ShieldAlert} label={t("accounts.withRestrictions")} value={stats.restricted} />
       </div>
+
+      {!IS_DEV && <section className="rounded-md border bg-card p-3 text-sm">
+        <button disabled={reviewBusy} onClick={() => review ? setReview(null) : inspect()}>
+          {reviewBusy ? "…" : review ? (ru ? "Свернуть" : "Collapse") : (ru ? "Проверить совпадения · Корзина" : "Review duplicates · Recycle folder")}
+        </button>
+        {review && <div className="mt-3 max-h-56 space-y-3 overflow-auto">
+          <p className="text-muted-foreground">{ru ? "Совпадения не удаляются автоматически. Для очистки выберите записи в таблице ниже." : "Matches are kept. Select entries in the table below to move them to the recycle folder."}</p>
+          {(["same_session", "same_user"] as const).map(key => <div key={key}>
+            <strong>{key === "same_session" ? (ru ? "Одна сессия" : "Same session") : (ru ? "Один пользователь" : "Same user")} · {review[key].length}</strong>
+            {review[key].map((group, i) => <div className="my-1 border-l pl-3" key={i}>
+              {group.map(id => <label key={id} className="block"><input type="checkbox" checked={selected.has(id)} onChange={() => setSelected(prev => {
+                const next = new Set(prev);
+                if (next.has(id)) next.delete(id); else next.add(id);
+                return next;
+              })} /> {id} · {review.files[id].join(", ")}</label>)}
+            </div>)}
+          </div>)}
+          <strong>{ru ? "Корзина" : "Recycle folder"} · {review.trash.length}</strong>
+          {review.trash.map(id => <div key={id}>{id} <button className="ml-3 text-primary" disabled={reviewBusy} onClick={async () => {
+            await recycle([id], true);
+            await refreshAccounts();
+          }}>{ru ? "Восстановить" : "Restore"}</button></div>)}
+        </div>}
+      </section>}
 
       {/* filters or bulk actions */}
       {hasSelection ? (
@@ -1390,7 +1438,7 @@ export function AccountsPage() {
                   onClick={async () => {
                     if (!IS_DEV) {
                       const ids = accounts.filter((a) => a.status === "Невалид" || a.status === "Invalid").map((a) => a.id);
-                      await invoke("delete_accounts", { ids });
+                      await recycle(ids);
                       await refreshAccounts();
                     }
                     setValidateResult(null);
@@ -1405,7 +1453,7 @@ export function AccountsPage() {
                   onClick={async () => {
                     if (!IS_DEV) {
                       const ids = accounts.filter((a) => a.status === "Невалид" || a.status === "Заморожен" || a.status === "Invalid" || a.status === "Frozen").map((a) => a.id);
-                      await invoke("delete_accounts", { ids });
+                      await recycle(ids);
                       await refreshAccounts();
                     }
                     setValidateResult(null);

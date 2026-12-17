@@ -1144,9 +1144,7 @@ fn resolve_bot_output_path(user_path: &str) -> std::path::PathBuf {
             p.with_extension("db")
         };
     }
-    let base = dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("kastor")
+    let base = crate::profile::root()
         .join("create_bots");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

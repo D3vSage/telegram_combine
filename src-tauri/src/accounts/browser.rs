@@ -54,9 +54,7 @@ impl BrowserInstance {
             proxy_url
         );
 
-        let accounts_base = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("kastor")
+        let accounts_base = crate::profile::root()
             .join("accounts");
         let storage = AccountStorage::new(&accounts_base);
         let session_path = storage.session_path(&account_id);
@@ -116,9 +114,7 @@ impl BrowserInstance {
         let data = build_telegram_web_data(&session, &json, user_id, &dc_auths, &user_info)?;
         let script = build_inject_script(&data);
 
-        let base_dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("kastor");
+        let base_dir = crate::profile::root();
         let chrome_dir = base_dir.join(CHROME_BASE_DIR);
         let chrome_exe = tokio::task::spawn_blocking(move || find_or_download_chrome(&chrome_dir))
             .await

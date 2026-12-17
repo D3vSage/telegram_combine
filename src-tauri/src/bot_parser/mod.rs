@@ -662,9 +662,7 @@ fn resolve_output_path(user_path: &str) -> PathBuf {
             p.with_extension("db")
         };
     }
-    let base = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("kastor")
+    let base = crate::profile::root()
         .join("bot_parser");
     let now = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     base.join(format!("bot_tokens_{now}.db"))

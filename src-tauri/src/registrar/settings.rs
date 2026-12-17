@@ -22,9 +22,7 @@ struct EncryptedSettings {
 }
 
 fn path() -> std::path::PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("kastor")
+    crate::profile::root()
         .join("registrar-settings.v1.json")
 }
 

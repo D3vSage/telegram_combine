@@ -168,9 +168,7 @@ pub async fn reporter_start(
     let message_files = Arc::new(message_files);
 
     // Initialize SQLite results DB
-    let data_dir = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("kastor")
+    let data_dir = crate::profile::root()
         .join("reporter");
     std::fs::create_dir_all(&data_dir).ok();
     let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();

@@ -122,7 +122,11 @@ export function CheckerResults({ open, onClose, accounts, invalidCount, enabledC
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [activeSubMenu, setActiveSubMenu] = useState<SubMenuType>(null);
   const [sorting, setSorting] = useState(false);
-  const [saved, setSaved] = useState(false);
+  type Row = { status: "saved" | "partial" | "failed" | "skipped"; errors: string[] };
+  const [report, setReport] = useState<Row[]>([]);
+  const [sortError, setSortError] = useState("");
+  const saved = report.length > 0 && report.every(row => row.status === "saved");
+  const pending = accounts.map((_, i) => i).filter(i => !report[i] || ["failed", "partial"].includes(report[i].status));
 
   const countryMap = useCountryMap(accounts);
   const countryGroups = useCountryGroups(accounts.filter((a) => a.spamblock === "none" || a.spamblock === "temp_geo" || a.spamblock === "perm"), countryMap);
@@ -158,6 +162,7 @@ export function CheckerResults({ open, onClose, accounts, invalidCount, enabledC
   ];
 
   const tryClose = () => {
+    if (sorting) return;
     if (saved) { onClose(); return; }
     setConfirmOpen(true);
   };
@@ -172,15 +177,21 @@ export function CheckerResults({ open, onClose, accounts, invalidCount, enabledC
 
   const handleSort = async () => {
     setSorting(true);
+    setSortError("");
     try {
       const { open: openDialog } = await import("@tauri-apps/plugin-dialog");
       const selected = await openDialog({ directory: true, multiple: false, title: t("checker.sortBtn") });
       if (selected) {
-        await invoke("checker_sort_results", { accounts, destPath: selected });
-        setSaved(true);
+        const rows = await invoke<Row[]>("checker_sort_results", {
+          accounts: pending.map(i => accounts[i]), destPath: selected
+        });
+        if (rows.length !== pending.length) throw new Error(t("common.error"));
+        const next = [...report];
+        pending.forEach((index, i) => { next[index] = rows[i]; });
+        setReport(next);
       }
     } catch (e) {
-      console.error(e);
+      setSortError(String(e));
     }
     setSorting(false);
   };
@@ -290,15 +301,23 @@ export function CheckerResults({ open, onClose, accounts, invalidCount, enabledC
             )}
           </div>
 
+          {sortError && <p role="alert" className="px-5 text-sm text-destructive">{sortError}</p>}
+          {report.length > 0 && <div className="max-h-32 shrink-0 overflow-auto border-t px-5 py-2 text-xs">
+            {(["saved", "partial", "failed", "skipped"] as const).map(status =>
+              <span className="mr-4 font-medium" key={status}>{t("checker." + status)} · {report.filter(row => row.status === status).length}</span>)}
+            {report.map((row, i) => row.status !== "saved" && <p key={i} className="mt-1 break-all">
+              #{i + 1} {accounts[i].source_path} — {t("checker." + row.status)} {row.errors.join(" · ")}
+            </p>)}
+          </div>}
           {/* footer */}
           <div className="flex items-center justify-end px-5 py-3 border-t border-border shrink-0">
             <button
               onClick={handleSort}
-              disabled={sorting || accounts.length === 0}
+              disabled={sorting || pending.length === 0}
               className="flex items-center gap-2 rounded-md border border-border bg-primary/10 px-4 py-2 text-sm font-medium text-primary hover:bg-primary/20 transition disabled:opacity-50"
             >
               <FolderDown className="h-4 w-4" />
-              {sorting ? t("checker.sorting") : t("checker.sortBtn")}
+              {sorting ? t("checker.sorting") : report.length && pending.length ? t("checker.retryExport") : t("checker.sortBtn")}
             </button>
           </div>
         </div>

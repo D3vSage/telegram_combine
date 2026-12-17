@@ -144,9 +144,7 @@ pub async fn account_actions_start(
 
     tokio::spawn(async move {
         // Create shared actions SQLite DB for this session
-        let db_dir = dirs::data_local_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("kastor")
+        let db_dir = crate::profile::root()
             .join("actions");
         std::fs::create_dir_all(&db_dir).ok();
         let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
