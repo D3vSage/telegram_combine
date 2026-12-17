@@ -119,7 +119,7 @@ export function SettingsPage() {
             change(key, settings[key]);
           }
         }}>{ru ? "Повторить сохранение" : "Retry save"}</button>
-      </div>
+      </div>}
       <div>
         <h2 className="text-lg font-semibold">{t("settings.title")}</h2>
         <p className="text-sm text-muted-foreground mt-1">{t("settings.subtitle")}</p>
