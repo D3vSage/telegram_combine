@@ -29,6 +29,7 @@ async function run() {
   for (const name of __PAGES__) pages[name] = modules["../src/components/" + name + ".tsx"][name];
   for (const [name, Page] of Object.entries(pages)) {
     current = name;
+    report.textContent = "opening " + name;
     for (let pass = 0; pass < 2; pass++) {
       show(Page);
       await tick();

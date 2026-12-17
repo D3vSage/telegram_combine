@@ -23,7 +23,7 @@ try {
     configFile: false, logLevel: "error",
     esbuild: { jsx: "automatic" },
     resolve: { alias: { "@": resolve("src") } },
-    define: { __PAGES__: JSON.stringify(pages) },
+    define: { __PAGES__: JSON.stringify(pages), "process.env.NODE_ENV": JSON.stringify("production") },
     build: {
       outDir: dir, emptyOutDir: false,
       lib: { entry: resolve("tests/screens.tsx"), formats: ["iife"], name: "Screens", fileName: () => "screens.js" },
@@ -32,8 +32,12 @@ try {
   });
   const html = join(dir, "index.html");
   writeFileSync(html, `<!doctype html><meta charset="utf-8">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'unsafe-inline'; img-src data:">
-    <div id="app"></div><pre id="result">pending</pre><script src="screens.js"></script>`);
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-isolated' 'self' file:; style-src 'unsafe-inline'; img-src data:">
+    <div id="app"></div><pre id="result">pending</pre><script nonce="isolated">
+      window.addEventListener("error", event => {
+        document.querySelector("#result").textContent = "FAIL " + (event.message || "bundle load") + " " + event.lineno;
+      }, true);
+    </script><script src="screens.js"></script>`);
   const dom = execFileSync(browser, [
     "--headless", "--no-first-run", "--disable-background-networking", "--disable-extensions",
     "--user-data-dir=" + join(dir, "browser"), "--virtual-time-budget=30000", "--dump-dom", pathToFileURL(html).href,
