@@ -210,7 +210,7 @@ export function ProxySettings({ active = true }: { active?: boolean }) {
     }
   };
 
-  const statusLabel = (s: string) => {
+  const proxyStatusLabel = (s: string) => {
     switch (s) { case "Valid": return t("proxy.statusValid"); case "Invalid": return t("proxy.statusInvalid"); case "Checking": return t("proxy.statusChecking"); default: return t("proxy.statusUnchecked"); }
   };
 
@@ -349,7 +349,7 @@ export function ProxySettings({ active = true }: { active?: boolean }) {
                     <td className="px-3 py-2.5">
                       <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
                         {statusIcon(px.status)}
-                        {statusLabel(px.status)}
+                        {proxyStatusLabel(px.status)}
                       </span>
                     </td>
                     <td className="px-3 py-2.5 text-xs text-muted-foreground">{formatLastCheck(px.last_check)}</td>
