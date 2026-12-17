@@ -54,6 +54,39 @@ type NavKey =
   | "registrar"
   | "settings";
 
+type WorkspaceKey = Exclude<NavKey, "dashboard" | "settings">;
+// Checked exhaustively at compile time. Keep a visited page mounted so switching
+// tabs does not reset its draft inputs or detach active task listeners.
+const workspace = {
+  "proxies": ProxySettings,
+  "accounts": AccountsPage,
+  "checker": CheckerPage,
+  "account-actions": AccountActionsPage,
+  "converter": ConverterPage,
+  "reporter": ReporterPage,
+  "create-bots": CreateBotsPage,
+  "create-channels": CreateChannelsPage,
+  "boost": BoostPage,
+  "stories": StoriesPage,
+  "auto-reply": AutoReplyPage,
+  "firstnakh": FirstCommentPage,
+  "inviter": InviterPage,
+  "interceptor": InterceptorPage,
+  "masslooking": MasslookingPage,
+  "mailing": MailingPage,
+  "cloner": ClonerPage,
+  "parser": ParserPage,
+  "randomizer": RandomizerPage,
+  "username-checker": UsernameCheckerPage,
+  "link-checker": LinkCheckerPage,
+  "global-search": GlobalSearchPage,
+  "forwarder": ForwarderPage,
+  "warmer": WarmerPage,
+  "bot-parser": BotParserPage,
+  "registrar": RegistrarPage,
+} satisfies Record<WorkspaceKey, unknown>;
+const workspaceKeys = Object.keys(workspace) as WorkspaceKey[];
+
 export function Dashboard() {
   const t = useT();
   const [active, setActive] = useState<NavKey>("dashboard");
@@ -206,140 +239,18 @@ export function Dashboard() {
         <div style={{ display: active === "dashboard" ? "block" : "none" }}>
           {active === "dashboard" && stats ? <DashboardHome stats={stats} /> : null}
         </div>
-        {visited.has("proxies") && (
-          <div style={{ display: active === "proxies" ? "block" : "none" }}>
-            <ProxySettings active={active === "proxies"} />
-          </div>
-        )}
-        {visited.has("accounts") && (
-          <div style={{ display: active === "accounts" ? "block" : "none" }}>
-            <AccountsPage active={active === "accounts"} />
-          </div>
-        )}
-        {visited.has("checker") && (
-          <div style={{ display: active === "checker" ? "block" : "none" }}>
-            <CheckerPage />
-          </div>
-        )}
-        {visited.has("account-actions") && (
-          <div style={{ display: active === "account-actions" ? "block" : "none" }}>
-            <AccountActionsPage />
-          </div>
-        )}
-        {visited.has("converter") && (
-          <div style={{ display: active === "converter" ? "block" : "none" }}>
-            <ConverterPage />
-          </div>
-        )}
-        {visited.has("reporter") && (
-          <div style={{ display: active === "reporter" ? "block" : "none" }}>
-            <ReporterPage />
-          </div>
-        )}
-        {visited.has("create-bots") && (
-          <div style={{ display: active === "create-bots" ? "block" : "none" }}>
-            <CreateBotsPage />
-          </div>
-        )}
-        {visited.has("create-channels") && (
-          <div style={{ display: active === "create-channels" ? "block" : "none" }}>
-            <CreateChannelsPage />
-          </div>
-        )}
-        {visited.has("boost") && (
-          <div style={{ display: active === "boost" ? "block" : "none" }}>
-            <BoostPage />
-          </div>
-        )}
-        {visited.has("stories") && (
-          <div style={{ display: active === "stories" ? "block" : "none" }}>
-            <StoriesPage />
-          </div>
-        )}
-        {visited.has("auto-reply") && (
-          <div style={{ display: active === "auto-reply" ? "block" : "none" }}>
-            <AutoReplyPage />
-          </div>
-        )}
-        {visited.has("firstnakh") && (
-          <div style={{ display: active === "firstnakh" ? "block" : "none" }}>
-            <FirstCommentPage />
-          </div>
-        )}
-        {visited.has("inviter") && (
-          <div style={{ display: active === "inviter" ? "block" : "none" }}>
-            <InviterPage />
-          </div>
-        )}
-        {visited.has("interceptor") && (
-          <div style={{ display: active === "interceptor" ? "block" : "none" }}>
-            <InterceptorPage />
-          </div>
-        )}
-        {visited.has("masslooking") && (
-          <div style={{ display: active === "masslooking" ? "block" : "none" }}>
-            <MasslookingPage />
-          </div>
-        )}
-        {visited.has("mailing") && (
-          <div style={{ display: active === "mailing" ? "block" : "none" }}>
-            <MailingPage />
-          </div>
-        )}
-        {visited.has("cloner") && (
-          <div style={{ display: active === "cloner" ? "block" : "none" }}>
-            <ClonerPage />
-          </div>
-        )}
-        {visited.has("parser") && (
-          <div style={{ display: active === "parser" ? "block" : "none" }}>
-            <ParserPage />
-          </div>
-        )}
-        {visited.has("randomizer") && (
-          <div style={{ display: active === "randomizer" ? "block" : "none" }}>
-            <RandomizerPage />
-          </div>
-        )}
-        {visited.has("username-checker") && (
-          <div style={{ display: active === "username-checker" ? "block" : "none" }}>
-            <UsernameCheckerPage />
-          </div>
-        )}
-        {visited.has("link-checker") && (
-          <div style={{ display: active === "link-checker" ? "block" : "none" }}>
-            <LinkCheckerPage />
-          </div>
-        )}
-        {visited.has("global-search") && (
-          <div style={{ display: active === "global-search" ? "block" : "none" }}>
-            <GlobalSearchPage />
-          </div>
-        )}
-        {visited.has("forwarder") && (
-          <div style={{ display: active === "forwarder" ? "block" : "none" }}>
-            <ForwarderPage />
-          </div>
-        )}
-        {visited.has("warmer") && (
-          <div style={{ display: active === "warmer" ? "block" : "none" }}>
-            <WarmerPage />
-          </div>
-        )}
-        {visited.has("bot-parser") && (
-          <div style={{ display: active === "bot-parser" ? "block" : "none" }}>
-            <BotParserPage />
-          </div>
-        )}
-        {visited.has("registrar") && (
-          <div style={{ display: active === "registrar" ? "block" : "none" }}>
-            <RegistrarPage />
-          </div>
-        )}
+        {workspaceKeys.map(key => {
+          if (!visited.has(key)) return null;
+          const Page = workspace[key];
+          const visible = active === key;
+          return (
+            <div key={key} data-screen={key} hidden={!visible}>
+              {key === "accounts" ? <AccountsPage active={visible} /> :
+                key === "proxies" ? <ProxySettings active={visible} /> : <Page />}
+            </div>
+          );
+        })}
         {active === "settings" && <SettingsPage />}
-        {active !== "dashboard" && active !== "proxies" && active !== "accounts" && active !== "checker" && active !== "account-actions" && active !== "converter" && active !== "reporter" && active !== "create-bots" && active !== "create-channels" && active !== "boost" && active !== "cloner" && active !== "parser" && active !== "randomizer" && active !== "username-checker" && active !== "link-checker" && active !== "global-search" && active !== "forwarder" && active !== "warmer" && active !== "bot-parser" && active !== "registrar" && active !== "settings" && active !== "stories" && active !== "auto-reply" && active !== "firstnakh" && active !== "inviter" && active !== "interceptor" && active !== "masslooking" && active !== "mailing" && (
-          <Placeholder section={navItems.find((n) => n.key === active)?.label || ""} />
-        )}
       </Suspense>
     );
   };
@@ -378,6 +289,7 @@ export function Dashboard() {
             return (
               <div key={cat.id} className="pt-2">
                 <button
+                  aria-expanded={isOpen}
                   onClick={() => toggleCategory(cat.id)}
                   className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-[13px] font-semibold text-sidebar-foreground/80 hover:bg-sidebar-accent/50 transition"
                 >
@@ -447,11 +359,13 @@ export function Dashboard() {
 
 function NavBtn({
   item, active, onClick, indent,
-}: { item: { label: string; icon: typeof Send }; active: boolean; onClick: () => void; indent?: boolean }) {
+}: { item: { key: NavKey; label: string; icon: typeof Send }; active: boolean; onClick: () => void; indent?: boolean }) {
   const Icon = item.icon;
   return (
     <button
       onClick={onClick}
+      data-nav={item.key}
+      aria-current={active ? "page" : undefined}
       className={`flex w-full items-center gap-2.5 rounded-md ${indent ? "pl-5 pr-2.5" : "px-2.5"} py-2 text-[13px] transition ${
         active
           ? "bg-sidebar-accent text-sidebar-accent-foreground shadow-sm border border-primary/30 font-semibold"
@@ -596,17 +510,6 @@ function StatCard({ icon: Icon, label, value, sub }: { icon: typeof Send; label:
       </div>
       <div className="mt-3 text-4xl font-bold tracking-tight">{value}</div>
       {sub && <div className="mt-1 text-xs text-muted-foreground">{sub}</div>}
-    </div>
-  );
-}
-
-function Placeholder({ section }: { section: string }) {
-  const t = useT();
-  return (
-    <div className="flex h-[75vh] flex-col items-center justify-center rounded-xl border border-dashed border-border bg-card/50">
-      <Construction className="h-12 w-12 text-muted-foreground mb-4" />
-      <h2 className="text-xl font-semibold">{t("dashboard.moduleTitle", { name: section })}</h2>
-      <p className="mt-2 text-sm text-muted-foreground">{t("dashboard.inDevelopment")}</p>
     </div>
   );
 }

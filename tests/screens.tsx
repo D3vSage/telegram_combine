@@ -135,6 +135,27 @@ async function settingsRetry(Page) {
   delete window.__TAURI_INTERNALS__;
 }
 
+async function navigateWorkspace() {
+  current = "dashboard navigation";
+  show(Dashboard);
+  for (const group of container.querySelectorAll("nav button[aria-expanded=false]")) group.click();
+  await waitFor(() => container.querySelectorAll("[data-nav]").length === 27, "expanded navigation");
+  const routes = [...container.querySelectorAll("[data-nav]")].map(b => b.dataset.nav).filter(k => k !== "dashboard");
+  for (const route of routes) {
+    current = "navigation " + route;
+    container.querySelector('[data-nav="' + route + '"]').click();
+    await waitFor(() => container.querySelector('[data-screen="' + route + '"]:not([hidden])')?.textContent?.trim(), "open");
+  }
+  for (const route of routes) {
+    const selector = '[data-screen="' + route + '"]';
+    const original = container.querySelector(selector);
+    container.querySelector('[data-nav="' + route + '"]').click();
+    await waitFor(() => container.querySelector(selector + ":not([hidden])"), "reopen");
+    check(container.querySelector(selector) === original, "remounted " + route);
+  }
+  close();
+}
+
 async function run() {
   const pages = { Dashboard };
   for (const name of __PAGES__) pages[name] = modules["../src/components/" + name + ".tsx"][name];
@@ -148,10 +169,11 @@ async function run() {
       close();
     }
   }
+  await navigateWorkspace();
   await checkProxyScope(pages.ProxySettings);
   await checkStop();
   await settingsRetry(pages.SettingsPage);
   check(!errors.length, errors.join(", "));
-  report.textContent = "PASS " + Object.keys(pages).length + " screens opened twice with empty data, proxy scope, stop confirmation, settings retry";
+  report.textContent = "PASS " + Object.keys(pages).length + " screens opened twice with empty data, 26 tabs revisited, proxy scope, stop confirmation, settings retry";
 }
 run().catch(error => { report.textContent = "FAIL " + String(error); });
