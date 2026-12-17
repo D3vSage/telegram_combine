@@ -17,7 +17,12 @@ export function confirmRun(message: string, ru: boolean, blocked: boolean, netwo
       const btn = document.createElement("button");
       btn.textContent = label;
       btn.className = "mr-2";
-      btn.onclick = () => dialog.close(value);
+      btn.dataset.action = value;
+      btn.onclick = () => {
+        dialog.close();
+        dialog.remove();
+        resolve(value === "ok");
+      };
       dialog.append(btn);
     }
     if (network) {
@@ -36,9 +41,9 @@ export function confirmRun(message: string, ru: boolean, blocked: boolean, netwo
     button(ru ? "Отмена" : "Cancel", "cancel");
     if (!blocked) button(ru ? "Подтвердить" : "Confirm", "ok");
     document.body.append(dialog);
-    dialog.onclose = () => {
+    dialog.oncancel = () => {
       dialog.remove();
-      resolve(dialog.returnValue === "ok");
+      resolve(false);
     };
     dialog.showModal();
   });
@@ -54,7 +59,7 @@ export async function launch<T = string>(command: string, args: Record<string, u
   const links = config.public_links as string[] | undefined;
   const review = await invoke<Review>("preflight", {
     ids: proxy ? [] : ids, input: links?.length ? null : input || null, output: output || null,
-    paths: args.folders ?? args.paths ?? [],
+    command, paths: args.folders ?? args.paths ?? [],
   });
   const errors = [...review.issues];
   if (config.delay_min != null && Number(config.delay_min) > Number(config.delay_max)) errors.push("delay");

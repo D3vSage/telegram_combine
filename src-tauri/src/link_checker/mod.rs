@@ -236,8 +236,21 @@ async fn run(
         }
     }
 
-    app.state::<TaskQueue>()
-        .update(task_id, |r| r.total = batches.iter().map(Vec::len).sum());
+    // Only the catalog passes public links in memory. Never checkpoint the
+    // contents of private invitation files in the queue history.
+    let track = !cfg.public_links.is_empty() && links.iter().all(|link| {
+        let username = link.strip_prefix("https://t.me/").or_else(|| link.strip_prefix('@'));
+        username.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    });
+    app.state::<TaskQueue>().update(task_id, |r| {
+        r.total = batches.iter().map(Vec::len).sum();
+        if track {
+            r.checks = Some(crate::queue::Checks {
+                ids: batches.iter().flatten().map(|(_, link)| link.clone()).collect(),
+                ..Default::default()
+            });
+        }
+    });
     let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
     let mut handles = Vec::new();
 
@@ -275,15 +288,22 @@ async fn run(
             };
 
             for (idx, link) in batch {
-                if !progress.checkpoint(&task).await {break}
+                if !progress.checkpoint(&task).await { break; }
                 if !token_clone.load(Ordering::Relaxed) { break; }
 
                 let result = check_link_full(&mut client, &link, max_fw, check_private, &token_clone).await;
 
                 // write result to SQLite
-                let mut failed=matches!(&result,CheckResult::Skipped(_));
-                if let CheckResult::Group{id,username,title,participants_count,is_broadcast}=&result{
-                    if !username.is_empty() && progress.catalog(&task,vec![crate::operations::PublicChannel::new(*id,username,title,*participants_count as i64,*is_broadcast)]).await.is_err(){failed=true}
+                let mut failure = matches!(&result, CheckResult::Skipped(_)).then_some("skipped");
+                if let CheckResult::Group { id, username, title, participants_count, is_broadcast } = &result {
+                    if !username.is_empty() {
+                        let channel = crate::operations::PublicChannel::new(
+                            *id, username, title, *participants_count as i64, *is_broadcast
+                        );
+                        if progress.catalog(&task, vec![channel]).await.is_err() {
+                            failure = Some("catalog_write");
+                        }
+                    }
                 }
                 match &result {
                     CheckResult::User { id, access_hash, username, first_name, last_name, phone, premium, bot, deleted } => {
@@ -299,7 +319,7 @@ async fn run(
                         if db.execute(
                             "INSERT INTO links (link, entity_type, entity_id, access_hash, username, first_name, last_name, phone, premium, bot, deleted, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'valid')",
                             params![link, type_str, id, access_hash, username, first_name, last_name, phone, *premium as i32, *bot as i32, *deleted as i32],
-                        ).is_err(){failed=true;}
+                        ).is_err() { failure = Some("result_write"); }
                     }
                     CheckResult::Group { id, title, username, participants_count, is_broadcast } => {
                         valid_clone.fetch_add(1, Ordering::Relaxed);
@@ -313,7 +333,7 @@ async fn run(
                         if db.execute(
                             "INSERT INTO links (link, entity_type, entity_id, username, title, participants_count, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'valid')",
                             params![link, type_str, id, username, title, *participants_count as i64],
-                        ).is_err(){failed=true;}
+                        ).is_err() { failure = Some("result_write"); }
                     }
                     CheckResult::PrivateGroup { title, link: orig_link } => {
                         valid_clone.fetch_add(1, Ordering::Relaxed);
@@ -325,7 +345,7 @@ async fn run(
                         if db.execute(
                             "INSERT INTO links (link, entity_type, title, status) VALUES (?1, 'private_group', ?2, 'valid')",
                             params![orig_link, title],
-                        ).is_err(){failed=true;}
+                        ).is_err() { failure = Some("result_write"); }
                     }
                     CheckResult::Invalid => {
                         invalid_clone.fetch_add(1, Ordering::Relaxed);
@@ -336,7 +356,7 @@ async fn run(
                         if db.execute(
                             "INSERT INTO links (link, entity_type, status) VALUES (?1, 'unknown', 'invalid')",
                             params![link],
-                        ).is_err(){failed=true;}
+                        ).is_err() { failure = Some("result_write"); }
                     }
                     CheckResult::Skipped(reason) => {
                         skipped_clone.fetch_add(1, Ordering::Relaxed);
@@ -347,11 +367,18 @@ async fn run(
                         if db.execute(
                             "INSERT INTO links (link, entity_type, status) VALUES (?1, 'unknown', 'skipped')",
                             params![link],
-                        ).is_err(){failed=true;}
+                        ).is_err() { failure = Some("result_write"); }
                     }
                 }
 
-                progress.update(&task,|r|{r.processed+=1;r.errors+=usize::from(failed)});
+                if track {
+                    progress.record_check(&task, link, failure.map(str::to_owned));
+                } else {
+                    progress.update(&task, |r| {
+                        r.processed += 1;
+                        r.errors += usize::from(failure.is_some());
+                    });
+                }
                 let delay = random_delay(cfg_clone.delay_min, cfg_clone.delay_max);
                 let jitter = if delay > 0 { rand::random::<u32>() % 200 } else { 0 };
                 let total_delay = delay + jitter;
@@ -673,10 +700,10 @@ fn random_delay(min: u32, max: u32) -> u32 {
     lo + (rand::random::<u32>() % (hi - lo + 1))
 }
 
-fn resolve_output_path(user_path: &str) -> PathBuf {
+pub(crate) fn resolve_output_path(user_path: &str) -> PathBuf {
     let trimmed = user_path.trim();
     if trimmed.is_empty() {
-        return PathBuf::new();
+        return crate::profile::root().join("link_check.db");
     }
     // ensure .db extension
     let p = PathBuf::from(trimmed);

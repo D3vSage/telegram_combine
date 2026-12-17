@@ -1,7 +1,7 @@
 import { useState, useEffect, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
-import { report, useText, useWorkspace } from "./store";
+import { report, save, useText, useWorkspace, workspace } from "./store";
 import { date } from "./tasks";
 
 type Channel = {
@@ -16,6 +16,12 @@ function subscribe(fn: () => void) {
   listeners.add(fn);
   return () => { listeners.delete(fn); };
 }
+export function sendLinks(links: string[], project: string) {
+  if (project !== workspace().filter.project && !save({ filter: { project, tag: "", folder: "" } })) return false;
+  transfer = { links, project };
+  listeners.forEach(fn => fn());
+  return true;
+}
 export function clearLinks() {
   transfer = undefined;
   listeners.forEach(fn => fn());
@@ -23,7 +29,7 @@ export function clearLinks() {
 export function useLinks() {
   const { project } = useWorkspace().filter;
   const data = useSyncExternalStore(subscribe, () => transfer);
-  return data?.project === project ? data?.links : undefined;
+  return { links: data?.links, wrongProject: !!data && data.project !== project };
 }
 
 export function Channels({ inspect }: { inspect: () => void }) {
@@ -79,9 +85,7 @@ export function Channels({ inspect }: { inspect: () => void }) {
         {t("Выбрать все", "Select all")} · {selected.length} / {visible.length}
       </button>
       <button disabled={!links.length} className="primary" onClick={() => {
-        transfer = { links, project };
-        listeners.forEach(fn => fn());
-        inspect();
+        if (sendLinks(links, project)) inspect();
       }}>{t("В проверку ссылок →", "Send to link checker →")}</button>
       {(["txt", "json", "csv", "xlsx"] as const).map(ext => <button key={ext} disabled={!links.length}
         onClick={() => report(ext, exportRows(), selected)}>{ext.toUpperCase()}</button>)}

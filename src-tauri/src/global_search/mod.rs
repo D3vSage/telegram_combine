@@ -931,7 +931,7 @@ fn mode_label(mode: &str) -> &'static str {
     }
 }
 
-fn resolve_output_path(user_path: &str) -> PathBuf {
+pub(crate) fn resolve_output_path(user_path: &str) -> PathBuf {
     let trimmed = user_path.trim();
     if !trimmed.is_empty() {
         return PathBuf::from(trimmed);

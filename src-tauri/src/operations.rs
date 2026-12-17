@@ -169,6 +169,7 @@ pub struct Review {
 }
 #[tauri::command]
 pub async fn preflight(
+    command: String,
     paths: Vec<String>,
     ids: Vec<String>,
     input: Option<String>,
@@ -215,7 +216,20 @@ pub async fn preflight(
                 Err(_) => review.issues.push("input".into()),
             }
         }
-        if let Some(path) = output {
+        let output = match command.as_str() {
+            "link_checker_start" => Some(crate::link_checker::resolve_output_path(
+                output.as_deref().unwrap_or_default(),
+            )),
+            "global_search_start" => Some(crate::global_search::resolve_output_path(
+                output.as_deref().unwrap_or_default(),
+            )),
+            "username_checker_start" => Some(crate::username_checker::resolve_output_path(
+                output.as_deref().unwrap_or_default(),
+            )),
+            _ => output.map(std::path::PathBuf::from),
+        };
+        if let Some(dest) = output {
+            let path = dest.to_string_lossy().to_string();
             let dest = Path::new(&path);
             if input.as_ref().is_some_and(|p| {
                 p == &path

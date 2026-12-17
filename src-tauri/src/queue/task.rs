@@ -47,6 +47,7 @@ pub struct Run {
     pub started: i64,
     pub ended: i64,
     pub priority: i8,
+    pub extra_delay: u64,
     pub paused: bool,
     pub paused_at: i64,
     pub paused_ms: i64,

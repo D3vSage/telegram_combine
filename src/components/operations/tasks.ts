@@ -7,7 +7,7 @@ import type { Checks } from "@/lib/workspace";
 export type Task = TaskInfo & {
   run: {
     key: string; created: number; started: number; ended: number; paused: boolean;
-    paused_at: number; paused_ms: number; priority: number; interrupted: boolean;
+    extra_delay: number; paused_at: number; paused_ms: number; priority: number; interrupted: boolean;
     processed: number; errors: number; total: number; checks: Checks | null;
     accounts: string[]; project: string;
   };

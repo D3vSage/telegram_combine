@@ -342,12 +342,7 @@ fn get_quick_actions() -> Vec<QuickAction> {
 async fn get_task_queue(
     queue: tauri::State<'_, TaskQueue>,
 ) -> Result<Vec<queue::TaskInfo>, String> {
-    let mut tasks = queue.get_tasks().await;
-    for task in &mut tasks {
-        task.run.checks = None;
-        task.run.accounts.clear()
-    }
-    Ok(tasks)
+    Ok(queue.summaries())
 }
 
 #[tauri::command]

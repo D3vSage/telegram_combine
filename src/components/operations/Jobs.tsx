@@ -6,6 +6,7 @@ import { isActive, statusLabel } from "@/lib/taskState";
 import { retryIds } from "@/lib/workspace";
 import { report, useText, useWorkspace } from "./store";
 import { date, elapsed, useTasks, type Task } from "./tasks";
+import { sendLinks } from "./Channels";
 import { launch } from "./launch";
 
 function reasons({ run, reasons }: Task) {
@@ -20,7 +21,7 @@ function table(rows: Task[]) {
       String(Math.round(elapsed(task))), String(task.run.total), String(task.run.processed),
       String(task.run.errors), JSON.stringify(reasons(task))])];
 }
-function Job({ task }: { task: Task }) {
+function Job({ task, inspect }: { task: Task; inspect: () => void }) {
   const { run, status, kind } = task;
   const t = useText();
   const ru = useI18n().locale === "ru";
@@ -40,7 +41,13 @@ function Job({ task }: { task: Task }) {
       if (error !== "Task cancelled") toast.error(String(error));
     } finally { setPending(false); }
   }
-  function replay() {
+  const completed = new Set(run.checks?.completed);
+  async function replay() {
+    if (kind === "link_checker") {
+      if (sendLinks(retry, run.project)) inspect();
+      return;
+    }
+    if (kind !== "validate" && kind !== "proxy_validate") return;
     const c = run.checks!;
     return launch(kind === "validate" ? "enqueue_validate" : "enqueue_validate_proxies", {
       ids: retry, threads: c.threads, checkRestrictions: c.restrictions, check2fa: c.two_fa, checkAging: c.aging,
@@ -52,7 +59,7 @@ function Job({ task }: { task: Task }) {
       <span className="text-primary">{run.interrupted ? t("Прервано при закрытии", "Interrupted") :
         run.paused ? t("Пауза", "Paused") : statusLabel(status, ru, translate)}</span>
     </div>
-    <small>{date(run.created)} · {kind} · {run.project || "—"} · {Math.round(elapsed(task))} s</small>
+    <small>{date(run.created)} · {run.key.slice(0, 8)} · {kind} · {run.project || "—"} · {Math.round(elapsed(task))} s</small>
     {run.total > 0 && <>
       <progress className="w-full accent-primary" max={run.total} value={run.processed} />
       <div className="row">
@@ -66,13 +73,17 @@ function Job({ task }: { task: Task }) {
         onChange={e => void act(() => invoke("adjust_task", { key: run.key, priority: Number(e.target.value) }))}>
         <option value={1}>{t("Высокий", "High")}</option><option value={0}>{t("Обычный", "Normal")}</option><option value={-1}>{t("Низкий", "Low")}</option>
       </select>}
+      {canPause && status === "Running" && <label>{t("Доп. задержка", "Extra delay")} <select value={run.extra_delay}
+        onChange={e => void act(() => invoke("adjust_task", { key: run.key, extraDelay: Number(e.target.value) }))}>
+        {[0, 1, 5, 10, 30, 60].map(n => <option key={n} value={n}>{n} s</option>)}
+      </select></label>}
       {canPause && <button onClick={() => void act(() => invoke("adjust_task", { key: run.key, pause: !run.paused }))}>
         {run.paused ? t("Продолжить", "Resume") : t("Пауза", "Pause")}
       </button>}
       {active && status !== "Stopping" && <button onClick={() => void act(() => invoke("stop_task", { taskId: task.id, key: run.key }))}>{t("Остановить", "Stop")}</button>}
       {retry.length > 0 && <button onClick={() => void act(replay)}>{t("Повторить ошибки и незавершённые", "Retry failed and unfinished")} · {retry.length}</button>}
       <button onClick={() => report("csv", run.checks ? [
-        ["id", "status"], ...run.checks.ids.map(id => [id, run.checks!.failures[id] || (run.checks!.completed.includes(id) ? "done" : "unfinished")]),
+        ["id", "status"], ...run.checks.ids.map(id => [id, run.checks!.failures[id] || (completed.has(id) ? "done" : "unfinished")]),
       ] : table([task]))}>CSV</button>
     </fieldset>
     {run.checks && run.errors > 0 && <details><summary>{t("Ошибки", "Errors")}</summary>
@@ -81,7 +92,7 @@ function Job({ task }: { task: Task }) {
   </article>;
 }
 
-export function Jobs({ stats }: { stats: boolean }) {
+export function Jobs({ stats, inspect }: { stats: boolean; inspect: () => void }) {
   const t = useText();
   const tasks = useTasks(stats);
   const [kind, setKind] = useState("");
@@ -140,7 +151,7 @@ export function Jobs({ stats }: { stats: boolean }) {
       </div>
     </>}
     {!filtered.length && <div className="panel">{t("Задач нет", "No tasks")}</div>}
-    {filtered.slice(0, limit).map((task, i) => <Job key={task.run.key || i} task={task} />)}
+    {filtered.slice(0, limit).map((task, i) => <Job key={task.run.key || i} task={task} inspect={inspect} />)}
     {filtered.length > limit && <button onClick={() => setLimit(limit + 30)}>{t("Ещё", "More")}</button>}
   </>;
 }

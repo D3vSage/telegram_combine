@@ -64,8 +64,14 @@ async function checkProxyScope(Page) {
   button(en.proxy.validateSelected).click();
   await waitFor(() => document.querySelector("dialog[open]"), "preflight");
   check(started.length === 0, "started before review");
-  document.querySelector("dialog[open] button:last-child").click();
-  await waitFor(() => started.length && button(en.proxy.checking), "start");
+  document.querySelector('[data-action="cancel"]').click();
+  await waitFor(() => button(en.proxy.validateSelected), "cancel");
+  check(!started.length, "cancel started a job");
+  button(en.proxy.validateSelected).click();
+  await waitFor(() => document.querySelector('dialog[open] [data-action="ok"]'), "confirm");
+  document.querySelector('dialog[open] [data-action="ok"]').click();
+  await waitFor(() => started.length, "IPC start");
+  await waitFor(() => button(en.proxy.checking), "running label");
   check(started.join() === "selected", "wrong task scope");
   status = "Done";
   await waitFor(() => button(en.proxy.deleteInvalid), "completed while another task is running");
@@ -142,6 +148,14 @@ async function settingsRetry(Page) {
 async function navigateWorkspace() {
   current = "dashboard navigation";
   show(Dashboard);
+  button("Task center").click();
+  await waitFor(() => container.querySelector("dialog[open]") && button("All time"), "task center");
+  for (const label of ["Statistics", "Channels", "Backups", "Telegram", "Tasks"]) {
+    const tab = [...container.querySelectorAll("dialog button[aria-pressed]")].find(b => b.textContent === label);
+    tab.click();
+    await waitFor(() => tab.getAttribute("aria-pressed") === "true", label);
+  }
+  container.querySelector("dialog[open]").close();
   for (const group of container.querySelectorAll("nav button[aria-expanded=false]")) group.click();
   await waitFor(() => container.querySelectorAll("[data-nav]").length === 27, "expanded navigation");
   const routes = [...container.querySelectorAll("[data-nav]")].map(b => b.dataset.nav).filter(k => k !== "dashboard");

@@ -44,7 +44,7 @@ function loadSavedConfig(): Config {
 
 export function LinkCheckerPage() {
   const t = useT();
-  const links = useLinks();
+  const { links, wrongProject } = useLinks();
   const text = useText();
   const [config, setConfig] = useState<Config>(loadSavedConfig());
   const [running, setRunning] = useState(false);
@@ -103,6 +103,10 @@ export function LinkCheckerPage() {
   };
 
   const handleStart = () => {
+    if (wrongProject) {
+      setLogs([text("Вернитесь в проект подборки или сбросьте её.", "Return to the source project or clear the selection.")]);
+      return;
+    }
     if (!links?.length && !config.inputPath.trim()) {
       setLogs((prev) => [...prev, `${t("common.error")}: ${t("validation.selectInputFile")}`]);
       return;
@@ -116,6 +120,10 @@ export function LinkCheckerPage() {
   };
 
   const doStart = async (ids: string[]) => {
+    if (wrongProject) {
+      setLogs([text("Вернитесь в проект подборки или сбросьте её.", "Return to the source project or clear the selection.")]);
+      return;
+    }
     setLogs([]);
     setStats({ valid: 0, invalid: 0, skipped: 0 });
     setRunning(true);

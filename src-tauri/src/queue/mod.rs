@@ -179,6 +179,7 @@ impl TaskQueue {
         })
     }
 
+    #[cfg(test)]
     pub async fn register_task(
         &self,
         id: String,
@@ -332,9 +333,10 @@ impl TaskQueue {
         crate::operations::catalog(project, key, source, rows).await
     }
     pub async fn checkpoint(&self, id: &str) -> bool {
+        let since = tokio::time::Instant::now();
         loop {
             let notified = self.changed.notified();
-            {
+            let (paused, delay) = {
                 let mut state = self.state.lock().unwrap();
                 let Some(t) = state.active_task(id) else {
                     return false;
@@ -342,11 +344,22 @@ impl TaskQueue {
                 if t.status == TaskStatus::Stopping {
                     return false;
                 }
-                if !t.run.paused {
-                    return true;
-                }
+                (
+                    t.run.paused,
+                    std::time::Duration::from_secs(t.run.extra_delay.min(60)),
+                )
+            };
+            if paused {
+                notified.await;
+                continue;
             }
-            notified.await
+            if since.elapsed() >= delay {
+                return true;
+            }
+            tokio::select! {
+                _=notified=>{},
+                _=tokio::time::sleep_until(since+delay)=>{},
+            }
         }
     }
     pub fn update(&self, id: &str, f: impl FnOnce(&mut Run)) {
@@ -371,7 +384,13 @@ impl TaskQueue {
             }
         })
     }
-    fn adjust(&self, key: &str, pause: Option<bool>, priority: Option<i8>) -> Result<(), String> {
+    fn adjust(
+        &self,
+        key: &str,
+        pause: Option<bool>,
+        priority: Option<i8>,
+        extra_delay: Option<u64>,
+    ) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         let t = state
             .tasks
@@ -389,6 +408,15 @@ impl TaskQueue {
         {
             return Err("Operation unsupported at this stage".into());
         }
+        if let Some(v) = extra_delay {
+            if !matches!(
+                t.kind.as_str(),
+                "validate" | "proxy_validate" | "link_checker" | "global_search"
+            ) {
+                return Err("Delay unsupported".into());
+            }
+            t.run.extra_delay = v.min(60);
+        }
         if let Some(v) = pause {
             t.run.pause(v)
         }
@@ -399,6 +427,21 @@ impl TaskQueue {
         self.changed.notify_waiters();
         self.persist();
         Ok(())
+    }
+    // Dashboard polls only these four fields. Avoid cloning per-item retry sets.
+    pub fn summaries(&self) -> Vec<TaskInfo> {
+        let state = self.state.lock().unwrap();
+        state
+            .tasks
+            .iter()
+            .map(|t| TaskInfo {
+                id: t.id.clone(),
+                kind: t.kind.clone(),
+                description: t.description.clone(),
+                status: t.status,
+                run: Run::default(),
+            })
+            .collect()
     }
     pub async fn get_tasks(&self) -> Vec<TaskInfo> {
         self.state.lock().unwrap().tasks.clone()
@@ -419,13 +462,14 @@ impl TaskQueue {
 }
 
 #[tauri::command]
-pub fn adjust_task(
+pub async fn adjust_task(
     key: String,
     pause: Option<bool>,
     priority: Option<i8>,
+    extra_delay: Option<u64>,
     queue: tauri::State<'_, TaskQueue>,
 ) -> Result<(), String> {
-    queue.adjust(&key, pause, priority)
+    queue.adjust(&key, pause, priority, extra_delay)
 }
 
 #[tauri::command]
@@ -596,22 +640,30 @@ mod control_tests {
             .reserve("b".into(), "validate".into(), "".into(), Run::default())
             .unwrap();
         let key = q.get_tasks().await[1].run.key.clone();
-        q.adjust(&key, None, Some(1)).unwrap();
+        q.adjust(&key, None, Some(1), None).unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(2), second.acquire())
                 .await
                 .unwrap()
         );
-        q.adjust(&key, Some(true), None).unwrap();
+        q.adjust(&key, Some(true), None, None).unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), q.checkpoint("b"))
                 .await
                 .is_err()
         );
-        q.adjust(&key, Some(false), None).unwrap();
+        q.adjust(&key, Some(false), None, None).unwrap();
+        assert!(q.checkpoint("b").await);
+        q.adjust(&key, None, None, Some(5)).unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), q.checkpoint("b"))
+                .await
+                .is_err()
+        );
+        q.adjust(&key, None, None, Some(0)).unwrap();
         assert!(q.checkpoint("b").await);
         assert!(!q.stop_run("b", Some("stale".into())));
-        q.adjust(&key, Some(true), None).unwrap();
+        q.adjust(&key, Some(true), None, None).unwrap();
         assert!(q.stop_task("b").await);
         assert!(!q.checkpoint("b").await);
         drop(second);

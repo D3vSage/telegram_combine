@@ -430,7 +430,8 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
       setValidating(true);
       setSelected(new Set());
       await refreshAccounts();
-    } catch {
+    } catch (error) {
+      if (error === "Task cancelled") return;
       toast.error(ru ? "Не удалось запустить проверку. Проверьте очередь задач." : "Could not start validation. Check the task queue.");
     } finally {
       startingValidation.current = false;

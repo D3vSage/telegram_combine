@@ -25,7 +25,7 @@ export function Center({ inspect }: { inspect: () => void }) {
         <div className="row">{tabs.map((name, i) => <button key={i} aria-pressed={tab === i} onClick={() => select(i)}>{name}</button>)}</div>
       </header>
       {open && <div className="p-5 space-y-4">
-        {tab < 2 && <Jobs key={tab} stats={tab === 1} />}
+        {tab < 2 && <Jobs key={tab} stats={tab === 1} inspect={() => { modal.current?.close(); inspect(); }} />}
         {tab === 2 && <Channels key={project} inspect={() => { modal.current?.close(); inspect(); }} />}
         {tab === 3 && <Backups />}
         {tab === 4 && <Notifications />}

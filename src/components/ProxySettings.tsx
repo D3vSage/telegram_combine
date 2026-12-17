@@ -130,7 +130,8 @@ export function ProxySettings({ active = true }: { active?: boolean }) {
     try {
       const taskId = await launch("enqueue_validate_proxies", { ids, threads });
       setCheck({ taskId, ids });
-    } catch {
+    } catch (error) {
+      if (error === "Task cancelled") return;
       toast.error(t("common.error"));
     } finally {
       setStarting(false);
