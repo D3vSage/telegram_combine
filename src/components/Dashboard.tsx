@@ -208,7 +208,7 @@ export function Dashboard() {
         </div>
         {visited.has("proxies") && (
           <div style={{ display: active === "proxies" ? "block" : "none" }}>
-            <ProxySettings />
+            <ProxySettings active={active === "proxies"} />
           </div>
         )}
         {visited.has("accounts") && (

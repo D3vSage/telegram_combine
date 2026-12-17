@@ -1,3 +1,6 @@
+import { toast } from "sonner";
+import { findTask, isActive, statusLabel, type TaskInfo } from "@/lib/taskState";
+import { storageMessage } from "@/lib/storageErrors";
 import { useState, useEffect, useRef, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -9,7 +12,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { useT } from "@/i18n";
+import { useI18n, useT } from "@/i18n";
 
 interface ProxyData {
   id: string;
@@ -18,15 +21,18 @@ interface ProxyData {
   port: number;
   username: string | null;
   password: string | null;
-  status: "Valid" | "Invalid" | "Unchecked";
+  status: "Valid" | "Invalid" | "Unchecked" | "Checking";
   last_check: string | null;
 }
 
-export function ProxySettings() {
+export function ProxySettings({ active = true }: { active?: boolean }) {
+  const ru = useI18n().locale === "ru";
   const t = useT();
   const [proxies, setProxies] = useState<ProxyData[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [validating, setValidating] = useState(false);
+  const [check, setCheck] = useState<{ taskId: string; ids: string[] } | null>(null);
+  const [starting, setStarting] = useState(false);
+  const validating = starting || check !== null;
   const [addType, setAddType] = useState<"socks5" | "socks4" | "https">("socks5");
   const [typeDropdownOpen, setTypeDropdownOpen] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState<"selected" | "all" | null>(null);
@@ -43,7 +49,7 @@ export function ProxySettings() {
   const [page, setPage] = useState(0);
   const pageSize = 30;
   const [dupeWarning, setDupeWarning] = useState<number | null>(null);
-  const [proxyResult, setProxyResult] = useState<{ valid: number; invalid: number } | null>(null);
+  const [proxyResult, setProxyResult] = useState<{ valid: number; invalidIds: string[] } | null>(null);
   const IS_DEV = !("__TAURI_INTERNALS__" in window);
 
   const refresh = async () => {
@@ -52,14 +58,43 @@ export function ProxySettings() {
     setProxies(list);
   };
 
-  useEffect(() => { refresh(); }, []);
-
-  // background refresh every 3 seconds
   useEffect(() => {
-    if (IS_DEV) return;
-    const interval = setInterval(refresh, 3000);
-    return () => clearInterval(interval);
-  }, []);
+    if (IS_DEV || (!active && !check)) return;
+    let disposed = false;
+    let pending = false;
+    const poll = async () => {
+      if (pending || disposed || document.hidden) return;
+      pending = true;
+      try {
+        const task = check ? findTask(await invoke<TaskInfo[]>("get_task_queue"), check.taskId) : null;
+        const rows = await invoke<ProxyData[]>("get_proxies");
+        if (disposed) return;
+        setProxies(rows);
+        if (!check || (task && isActive(task))) return;
+        setCheck(null);
+        if (!task || task.status !== "Done") {
+          toast.warning(task ? statusLabel(task.status, ru, t) : (ru ? "Результат недоступен" : "Result unavailable"));
+          return;
+        }
+        const requested = new Set(check.ids);
+        const checked = rows.filter(row => requested.has(row.id));
+        if (checked.length !== requested.size || checked.some(row => !["Valid", "Invalid"].includes(row.status))) {
+          toast.warning(statusLabel("Partial", ru, t));
+          return;
+        }
+        const invalidIds = checked.filter(row => row.status === "Invalid").map(row => row.id);
+        setSelected(new Set());
+        setProxyResult({ valid: checked.length - invalidIds.length, invalidIds });
+      } catch {
+        if (!disposed) toast.error(t("common.error"), { id: "proxy-refresh" });
+      } finally {
+        pending = false;
+      }
+    };
+    void poll();
+    const timer = setInterval(poll, check ? 1500 : 3000);
+    return () => { disposed = true; clearInterval(timer); };
+  }, [active, check, ru, t]);
 
   const filtered = useMemo(() => proxies.filter((p) => {
     if (!search) return true;
@@ -68,6 +103,9 @@ export function ProxySettings() {
       (p.username && p.username.toLowerCase().includes(s));
   }), [proxies, search]);
 
+  useEffect(() => {
+    setPage(p => Math.min(p, Math.max(0, Math.ceil(filtered.length / pageSize) - 1)));
+  }, [filtered.length]);
   const allSelected = filtered.length > 0 && filtered.every((p) => selected.has(p.id));
   const hasSelection = selected.size > 0;
 
@@ -85,27 +123,32 @@ export function ProxySettings() {
   };
 
   const handleValidate = async () => {
-    if (IS_DEV) return;
-    setValidating(true);
-    const ids = hasSelection ? Array.from(selected) : [];
-    await invoke<string>("enqueue_validate_proxies", { ids, threads });
-    setTimeout(async () => {
-      const poll = setInterval(async () => {
-        const [queued, running] = await invoke<[number, number]>("get_queue_stats");
-        if (queued === 0 && running === 0) {
-          clearInterval(poll);
-          const freshList = await invoke<ProxyData[]>("get_proxies");
-          setProxies(freshList);
-          setValidating(false);
-          setSelected(new Set());
-          const valid = freshList.filter((p) => p.status === "Valid").length;
-          const invalid = freshList.filter((p) => p.status === "Invalid").length;
-          setProxyResult({ valid, invalid });
-        } else {
-          await refresh();
-        }
-      }, 1500);
-    }, 500);
+    if (IS_DEV || validating || !proxies.length) return;
+    const ids = hasSelection ? [...selected] : proxies.map(row => row.id);
+    setStarting(true);
+    try {
+      const taskId = await invoke<string>("enqueue_validate_proxies", { ids, threads });
+      setCheck({ taskId, ids });
+    } catch {
+      toast.error(t("common.error"));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const removeCheckedInvalid = async () => {
+    if (!proxyResult || IS_DEV) return;
+    try {
+      // Only remove rows included in this result that are still marked invalid.
+      const current = await invoke<ProxyData[]>("get_proxies");
+      const batch = new Set(proxyResult.invalidIds);
+      const ids = current.filter(row => batch.has(row.id) && row.status === "Invalid").map(row => row.id);
+      if (ids.length) await invoke("remove_proxies", { ids });
+      setProxyResult(null);
+      await refresh();
+    } catch {
+      toast.error(t("common.error"));
+    }
   };
 
   const handleDelete = async () => {
@@ -128,11 +171,13 @@ export function ProxySettings() {
 
   const handleReloadFromTxt = async () => {
     if (IS_DEV) return;
-    const [count, dupes] = await invoke<[number, number]>("import_proxies_from_txt", { proxyType: addType });
-    if (dupes > 0) {
-      setDupeWarning(dupes);
+    try {
+      const [count, dupes] = await invoke<[number, number]>("import_proxies_from_txt", { proxyType: addType });
+      if (dupes > 0) setDupeWarning(dupes);
+      if (count > 0) await refresh();
+    } catch (error) {
+      toast.error(error === "invalid_proxy_file" ? storageMessage(error, ru) : t("common.error"));
     }
-    if (count > 0) await refresh();
   };
 
   const [removeOneId, setRemoveOneId] = useState<string | null>(null);
@@ -225,7 +270,7 @@ export function ProxySettings() {
 
         <button
           onClick={handleValidate}
-          disabled={validating}
+          disabled={validating || proxies.length === 0}
           className="flex items-center gap-1.5 rounded-md border border-border bg-card px-3 py-1.5 text-sm font-medium hover:border-primary/50 transition disabled:opacity-50"
         >
           <ShieldCheck className="h-3.5 w-3.5" />
@@ -417,7 +462,7 @@ export function ProxySettings() {
               </div>
               <div className="flex justify-between">
                 <span className="text-muted-foreground">{t("proxy.resultInvalid")}:</span>
-                <span className="font-medium text-[oklch(0.55_0.1_25)]">{proxyResult.invalid}</span>
+                <span className="font-medium text-[oklch(0.55_0.1_25)]">{proxyResult.invalidIds.length}</span>
               </div>
             </div>
             <div className="flex flex-col gap-2">
@@ -427,16 +472,9 @@ export function ProxySettings() {
               >
                 {t("common.ok")}
               </button>
-              {proxyResult.invalid > 0 && (
+              {proxyResult.invalidIds.length > 0 && (
                 <button
-                  onClick={async () => {
-                    if (!IS_DEV) {
-                      const invalidIds = proxies.filter((p) => p.status === "Invalid").map((p) => p.id);
-                      await invoke("remove_proxies", { ids: invalidIds });
-                      await refresh();
-                    }
-                    setProxyResult(null);
-                  }}
+                  onClick={removeCheckedInvalid}
                   className="w-full rounded-md border border-border px-3 py-2 text-sm text-muted-foreground font-medium hover:text-destructive hover:border-destructive/30 transition"
                 >
                   {t("proxy.deleteInvalid")}

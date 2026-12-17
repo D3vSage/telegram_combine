@@ -24,6 +24,52 @@ function close() {
   flushSync(() => root.render(null));
 }
 
+const button = (label: string) => [...container.querySelectorAll("button")].find(b => b.textContent.trim() === label);
+
+async function waitFor(test, label) {
+  for (let n = 0; n < 100; n++) {
+    if (test()) return;
+    await tick();
+  }
+  throw new Error(current + " timeout " + label);
+}
+
+async function checkProxyScope(Page) {
+  current = "proxy result scope";
+  const { en } = await import("@/i18n/en");
+  const rows = ["selected", "unrelated"].map(id => ({
+    id, host: "localhost", port: 8080, proxy_type: "Https", status: "Invalid", last_check: null,
+  }));
+  let removed = [];
+  let started = [];
+  let status = "Running";
+  window.__TAURI_INTERNALS__ = { invoke: async (name, args) => {
+    switch (name) {
+      case "get_settings": return {};
+      case "get_proxies": return rows;
+      case "set_locale": return;
+      case "enqueue_validate_proxies": started = args.ids; return "test";
+      case "get_task_queue": return [{ id: "other", status: "Running" }, { id: "test", status }];
+      case "remove_proxies": removed = args.ids; return removed.length;
+      default: throw new Error("unexpected command " + name);
+    }
+  }};
+  show(Page);
+  await waitFor(() => container.querySelector("tbody input"), "initial rows");
+  container.querySelector("tbody input").click();
+  await waitFor(() => button(en.proxy.validateSelected), "select");
+  button(en.proxy.validateSelected).click();
+  await waitFor(() => started.length && button(en.proxy.checking), "start");
+  check(started.join() === "selected", "wrong task scope");
+  status = "Done";
+  await waitFor(() => button(en.proxy.deleteInvalid), "completed while another task is running");
+  button(en.proxy.deleteInvalid).click();
+  await waitFor(() => removed.length, "remove");
+  check(removed.join() === "selected", "unrelated row removed");
+  close();
+  delete window.__TAURI_INTERNALS__;
+}
+
 async function run() {
   const pages = { Dashboard };
   for (const name of __PAGES__) pages[name] = modules["../src/components/" + name + ".tsx"][name];
@@ -37,7 +83,8 @@ async function run() {
       close();
     }
   }
+  await checkProxyScope(pages.ProxySettings);
   check(!errors.length, errors.join(", "));
-  report.textContent = "PASS " + Object.keys(pages).length + " screens opened twice with empty data";
+  report.textContent = "PASS " + Object.keys(pages).length + " screens opened twice with empty data, proxy removal scoped to selection";
 }
 run().catch(error => { report.textContent = "FAIL " + String(error); });
