@@ -51,6 +51,7 @@ pub struct CreateBotsConfig {
 
 #[tauri::command]
 pub async fn create_bots_start(
+    project: Option<String>,
     ids: Vec<String>,
     mut config: CreateBotsConfig,
     max_flood_wait: u64,
@@ -64,7 +65,9 @@ pub async fn create_bots_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "create_bots".to_string(),
             t_with("botcreator_task_name", &[("count", &ids.len().to_string())]),

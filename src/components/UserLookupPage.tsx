@@ -1,3 +1,5 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -93,7 +95,7 @@ export function UserLookupPage() {
     setStats({ found: 0, notFound: 0 });
     setRunning(true);
     try {
-      const tid = await invoke<string>("user_lookup_start", {
+      const tid = await launch("user_lookup_start", {
         ids,
         config: serializeConfig(config),
       });
@@ -126,6 +128,7 @@ export function UserLookupPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="UserLookup" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       {/* config panel */}
       <div className="rounded-xl border border-border bg-card overflow-hidden">
         <div className="p-6 space-y-6">

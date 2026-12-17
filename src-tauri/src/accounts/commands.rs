@@ -842,6 +842,7 @@ pub async fn validate_proxies(ids: Vec<String>, threads: Option<usize>) -> Vec<(
     };
     let concurrency = threads.unwrap_or(10).clamp(1, 1000);
     crate::proxy::validate_proxies_batch(
+        None,
         &mut list,
         &target_ids,
         concurrency,

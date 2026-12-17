@@ -879,6 +879,7 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 
 #[tauri::command]
 pub async fn converter_start(
+    project: Option<String>,
     paths: Vec<String>,
     from_format: String,
     to_format: String,
@@ -901,7 +902,9 @@ pub async fn converter_start(
 
     let queue: tauri::State<'_, TaskQueue> = app_handle.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &[],
+            project,
             "converter".to_string(),
             "converter".to_string(),
             t("converter_task_name"),

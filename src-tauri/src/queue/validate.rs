@@ -58,6 +58,7 @@ mod tests {
 
 #[tauri::command]
 pub async fn enqueue_validate(
+    project: Option<String>,
     ids: Vec<String>,
     check_restrictions: Option<bool>,
     check_2fa: Option<bool>,
@@ -120,7 +121,23 @@ pub async fn enqueue_validate(
     let state_arc = Arc::clone(&state);
     let ids_clone = ids.clone();
 
+    let monitor = queue.inner().clone();
+    let run = super::Run {
+        project: project.unwrap_or_default(),
+        accounts: ids.clone(),
+        total: count,
+        checks: Some(super::Checks {
+            ids,
+            threads: concurrency,
+            restrictions: do_restrictions,
+            two_fa: do_2fa,
+            aging: do_aging,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
     queue.enqueue(
+        run,
         task_id.clone(),
         "validate".to_string(),
         crate::i18n::t_with("validate_task_name", &[("count", &count.to_string())]),
@@ -152,11 +169,15 @@ pub async fn enqueue_validate(
                     let do_r = do_restrictions;
                     let do_2fa_check = do_2fa;
 
+                    let progress = monitor.clone();
+                    let key = task_id.clone();
                     handles.push((
                         id.clone(),
                         tokio::spawn(async move {
                             let _permit = sem.acquire().await.unwrap();
-                            if !running.load(std::sync::atomic::Ordering::Acquire) {
+                            if !progress.checkpoint(&key).await
+                                || !running.load(std::sync::atomic::Ordering::Acquire)
+                            {
                                 return;
                             }
 
@@ -412,6 +433,13 @@ pub async fn enqueue_validate(
                                 let json_path = storage.json_path(&id_clone);
                                 fail_validation(&state_clone, &json_path, &id_clone, "timeout");
                             }
+                            let error = state_clone
+                                .lock()
+                                .unwrap()
+                                .validation_errors
+                                .get(&id_clone)
+                                .cloned();
+                            progress.record_check(&key, id_clone, error);
                         }),
                     ));
                 }
@@ -419,6 +447,7 @@ pub async fn enqueue_validate(
                 for (id, handle) in handles {
                     if handle.await.is_err() {
                         fail_validation(&state_arc, &storage.json_path(&id), &id, "unknown");
+                        monitor.record_check(&task_id, id, Some("unknown".into()));
                     }
                 }
 

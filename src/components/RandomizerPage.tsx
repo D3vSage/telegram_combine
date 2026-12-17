@@ -1,3 +1,4 @@
+import { Presets } from "@/components/operations/Presets";
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Copy, Check } from "lucide-react";
@@ -45,6 +46,7 @@ export function RandomizerPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="Randomizer" disabled={false} value={{mode, chance}} defaults={{mode: "standard" as Mode, chance: 50}} apply={v => { setMode(v.mode); setChance(v.chance); }} />
       <p className="text-sm text-muted-foreground">{t("descriptions.randomizer")}</p>
       {/* mode tabs */}
       <div className="flex gap-2 flex-wrap">

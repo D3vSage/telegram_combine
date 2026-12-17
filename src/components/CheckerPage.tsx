@@ -1,3 +1,5 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { subscriptions } from "@/lib/subscriptions";
 import { useState, useRef, useEffect, lazy, Suspense } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -67,6 +69,14 @@ export interface CheckerAccount {
   source_path: string;
 }
 
+const defaultOptions: CheckerOptions = {
+      valid: true, twoFa: false, stars: false, channels: false, channelsMin: 100,
+      groups: false, groupsMin: 100, shortTag: false, shortChannelTag: false,
+      nftGifts: false, premium: false, cryptoBots: false, seedPhrases: false,
+      passFiles: false, channelCount: false, phone888: false, nftTags: false,
+      shortId: false, regDate: false, channelBalances: false, addToPanel: false, threads: 5,
+    };
+
 export function CheckerPage() {
   const t = useT();
   const [folders, setFolders] = useState<string[]>([]);
@@ -83,21 +93,9 @@ export function CheckerPage() {
   const [options, setOptions] = useState<CheckerOptions>(() => {
     try {
       const saved = localStorage.getItem("checker_options");
-      if (saved) return { ...{
-        valid: true, twoFa: false, stars: false, channels: false, channelsMin: 100,
-        groups: false, groupsMin: 100, shortTag: false, shortChannelTag: false,
-        nftGifts: false, premium: false, cryptoBots: false, seedPhrases: false,
-        passFiles: false, channelCount: false, phone888: false, nftTags: false,
-        shortId: false, regDate: false, channelBalances: false, addToPanel: false, threads: 5,
-      }, ...JSON.parse(saved) };
+      if (saved) return { ...defaultOptions, ...JSON.parse(saved) };
     } catch {}
-    return {
-      valid: true, twoFa: false, stars: false, channels: false, channelsMin: 100,
-      groups: false, groupsMin: 100, shortTag: false, shortChannelTag: false,
-      nftGifts: false, premium: false, cryptoBots: false, seedPhrases: false,
-      passFiles: false, channelCount: false, phone888: false, nftTags: false,
-      shortId: false, regDate: false, channelBalances: false, addToPanel: false, threads: 5,
-    };
+    return defaultOptions;
   });
 
   useEffect(() => {
@@ -194,7 +192,7 @@ export function CheckerPage() {
         events.close();
       }));
       const opts = { ...options, parseAging: true, regDate: true };
-      await invoke("checker_start", { folders, options: opts });
+      await launch("checker_start", { folders, options: opts });
     } catch (error) {
       events.close();
       addLog(String(error));
@@ -247,6 +245,7 @@ export function CheckerPage() {
   return (
     <div className="space-y-5">
       <p className="text-sm text-muted-foreground">{t("descriptions.checker")}</p>
+      <Presets module="Checker" disabled={running} value={options} defaults={defaultOptions} apply={setOptions} />
       {/* no proxy warning */}
       {noProxyWarning && (
         <div className="flex items-center gap-3 rounded-md border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm">

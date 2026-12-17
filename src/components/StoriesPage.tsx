@@ -1,3 +1,5 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -178,7 +180,7 @@ export function StoriesPage() {
     setRunning(true);
     setError(null);
     try {
-      const tid = await invoke<string>("stories_start", {
+      const tid = await launch("stories_start", {
         ids,
         config: {
           media_type: config.mediaType,
@@ -213,6 +215,7 @@ export function StoriesPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="Stories" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       <p className="text-sm text-muted-foreground">{t("descriptions.stories")}</p>
       {/* config panel */}
       <div className="rounded-xl border border-border bg-card overflow-hidden">

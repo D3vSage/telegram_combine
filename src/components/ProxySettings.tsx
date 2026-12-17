@@ -1,3 +1,4 @@
+import { launch } from "@/components/operations/launch";
 import { toast } from "sonner";
 import { findTask, isActive, statusLabel, type TaskInfo } from "@/lib/taskState";
 import { storageMessage } from "@/lib/storageErrors";
@@ -127,9 +128,10 @@ export function ProxySettings({ active = true }: { active?: boolean }) {
     const ids = hasSelection ? [...selected] : proxies.map(row => row.id);
     setStarting(true);
     try {
-      const taskId = await invoke<string>("enqueue_validate_proxies", { ids, threads });
+      const taskId = await launch("enqueue_validate_proxies", { ids, threads });
       setCheck({ taskId, ids });
-    } catch {
+    } catch (error) {
+      if (error === "Task cancelled") return;
       toast.error(t("common.error"));
     } finally {
       setStarting(false);

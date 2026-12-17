@@ -213,3 +213,8 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+pub(crate) fn for_backup() -> Result<AppSettings, String> {
+    let _guard = SETTINGS.lock().unwrap();
+    AppSettings::read().map_err(|_| "Cannot read settings".into())
+}

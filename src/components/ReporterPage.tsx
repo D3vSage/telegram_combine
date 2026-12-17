@@ -1,6 +1,7 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Play, Square } from "lucide-react";
 import { AccountPickerModal } from "@/components/AccountPickerModal";
@@ -163,7 +164,7 @@ export function ReporterPage() {
     setStats({ done: 0, errors: 0, inProgress: ids.length * config.limitPerAccount });
     setRunning(true);
     try {
-      const tid = await invoke<string>("reporter_start", {
+      const tid = await launch("reporter_start", {
         ids,
         config: {
           mode: config.mode,
@@ -206,6 +207,7 @@ export function ReporterPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="Reporter" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       <p className="text-sm text-muted-foreground">{t("descriptions.reporter")}</p>
       {/* mode tabs */}
       <div className="flex gap-2 flex-wrap">

@@ -50,6 +50,7 @@ pub async fn checker_release(state: tauri::State<'_, Preparation>) -> Result<(),
 
 #[tauri::command]
 pub async fn checker_start(
+    project: Option<String>,
     folders: Vec<String>,
     options: CheckerOptions,
     app_handle: AppHandle,
@@ -96,7 +97,7 @@ pub async fn checker_start(
             queue.stop_task(&id).await;
             Err("Cancelled".to_owned())
         }
-        result=queue.register_task(id.clone(),"checker".into(),t_with("checker_task_name",&[("count",&total.to_string())]))=>result
+        result=queue.register_for(&[],project,id.clone(),"checker".into(),t_with("checker_task_name",&[("count",&total.to_string())]))=>result
     };
     let workspace = Arc::new(workspace);
     {

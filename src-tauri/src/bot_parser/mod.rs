@@ -37,6 +37,7 @@ fn default_threads() -> usize {
 
 #[tauri::command]
 pub async fn bot_parser_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: BotParserConfig,
     app: tauri::AppHandle,
@@ -49,7 +50,9 @@ pub async fn bot_parser_start(
     let tid = task_id.clone();
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "bot_parser".to_string(),
             t_with("bot_parser_task_name", &[("count", &ids.len().to_string())]),

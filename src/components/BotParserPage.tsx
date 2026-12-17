@@ -1,6 +1,7 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useTaskStop } from "@/lib/useTaskStop";
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FolderOpen, Play, RotateCcw, Square } from "lucide-react";
 import { AccountPickerModal } from "@/components/AccountPickerModal";
@@ -16,14 +17,16 @@ interface Config {
 
 const IS_DEV = !("__TAURI_INTERNALS__" in window);
 
-export function BotParserPage() {
-  const t = useT();
-  const [config, setConfig] = useState<Config>({
+const defaultConfig: Config = {
     outputPath: "",
     regenerateTokens: false,
     threads: 3,
     maxFloodWait: 0,
-  });
+  };
+
+export function BotParserPage() {
+  const t = useT();
+  const [config, setConfig] = useState<Config>(defaultConfig);
   const [running, setRunning] = useState(false);
   const { handleStop, setTaskId } = useTaskStop(running, setRunning);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -89,7 +92,7 @@ export function BotParserPage() {
     setRunning(true);
     setTaskId(null);
     try {
-      const tid = await invoke<string>("bot_parser_start", {
+      const tid = await launch("bot_parser_start", {
         ids,
         config: {
           outputPath: config.outputPath.trim(),
@@ -109,6 +112,7 @@ export function BotParserPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="BotParser" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       <p className="text-sm text-muted-foreground">{t("descriptions.botParser")}</p>
 
       <div className="rounded-xl border border-border bg-card overflow-hidden">

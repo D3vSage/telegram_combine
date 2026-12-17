@@ -23,6 +23,8 @@ use crate::queue::TaskQueue;
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct LinkCheckerConfig {
+    #[serde(default)]
+    pub public_links: Vec<String>,
     pub input_path: String,
     pub output_path: String,
     pub max_flood_wait: u32,
@@ -65,6 +67,7 @@ enum CheckResult {
 
 #[tauri::command]
 pub async fn link_checker_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: LinkCheckerConfig,
     app: tauri::AppHandle,
@@ -76,7 +79,9 @@ pub async fn link_checker_start(
     let tid = task_id.clone();
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "link_checker".to_string(),
             t("link_checker_task_name"),
@@ -86,7 +91,7 @@ pub async fn link_checker_start(
     let cfg = Arc::new(config);
     tokio::spawn(async move {
         let _registration = registration;
-        let result = run(ids, cfg.clone(), &app, token.clone()).await;
+        let result = run(&task_id, ids, cfg.clone(), &app, token.clone()).await;
         match &result {
             Ok(_) => {
                 emit(&app, t("done"));
@@ -146,17 +151,22 @@ fn init_db(path: &PathBuf) -> Result<rusqlite::Connection, String> {
 }
 
 async fn run(
+    task_id: &str,
     account_ids: Vec<String>,
     cfg: Arc<LinkCheckerConfig>,
     app: &tauri::AppHandle,
     token: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let input_path = cfg.input_path.trim();
-    if input_path.is_empty() {
-        return Err(t("link_checker_no_input_file"));
-    }
-    let lines = std::fs::read_to_string(input_path)
-        .map_err(|e| t_with("link_checker_read_error", &[("error", &e.to_string())]))?;
+    let lines = if !cfg.public_links.is_empty() {
+        cfg.public_links.join("\n")
+    } else {
+        if input_path.is_empty() {
+            return Err(t("link_checker_no_input_file"));
+        }
+        std::fs::read_to_string(input_path)
+            .map_err(|e| t_with("link_checker_read_error", &[("error", &e.to_string())]))?
+    };
     let mut links: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for line in lines.lines() {
@@ -226,6 +236,21 @@ async fn run(
         }
     }
 
+    // Only the catalog passes public links in memory. Never checkpoint the
+    // contents of private invitation files in the queue history.
+    let track = !cfg.public_links.is_empty() && links.iter().all(|link| {
+        let username = link.strip_prefix("https://t.me/").or_else(|| link.strip_prefix('@'));
+        username.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    });
+    app.state::<TaskQueue>().update(task_id, |r| {
+        r.total = batches.iter().map(Vec::len).sum();
+        if track {
+            r.checks = Some(crate::queue::Checks {
+                ids: batches.iter().flatten().map(|(_, link)| link.clone()).collect(),
+                ..Default::default()
+            });
+        }
+    });
     let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
     let mut handles = Vec::new();
 
@@ -239,6 +264,8 @@ async fn run(
         let account_id = account_ids[thread_idx].clone();
         let sem = sem.clone();
         let token_clone = token.clone();
+        let task = task_id.to_owned();
+        let progress = app.state::<TaskQueue>().inner().clone();
         let app_clone = app.clone();
         let db_clone = db.clone();
         let valid_clone = valid_count.clone();
@@ -261,11 +288,23 @@ async fn run(
             };
 
             for (idx, link) in batch {
+                if !progress.checkpoint(&task).await { break; }
                 if !token_clone.load(Ordering::Relaxed) { break; }
 
                 let result = check_link_full(&mut client, &link, max_fw, check_private, &token_clone).await;
 
                 // write result to SQLite
+                let mut failure = matches!(&result, CheckResult::Skipped(_)).then_some("skipped");
+                if let CheckResult::Group { id, username, title, participants_count, is_broadcast } = &result {
+                    if !username.is_empty() {
+                        let channel = crate::operations::PublicChannel::new(
+                            *id, username, title, *participants_count as i64, *is_broadcast
+                        );
+                        if progress.catalog(&task, vec![channel]).await.is_err() {
+                            failure = Some("catalog_write");
+                        }
+                    }
+                }
                 match &result {
                     CheckResult::User { id, access_hash, username, first_name, last_name, phone, premium, bot, deleted } => {
                         valid_clone.fetch_add(1, Ordering::Relaxed);
@@ -277,10 +316,10 @@ async fn run(
                             ("link", &link), ("kind", type_str), ("name", display_name),
                         ]));
                         let db = db_clone.lock().await;
-                        db.execute(
+                        if db.execute(
                             "INSERT INTO links (link, entity_type, entity_id, access_hash, username, first_name, last_name, phone, premium, bot, deleted, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'valid')",
                             params![link, type_str, id, access_hash, username, first_name, last_name, phone, *premium as i32, *bot as i32, *deleted as i32],
-                        ).ok();
+                        ).is_err() { failure = Some("result_write"); }
                     }
                     CheckResult::Group { id, title, username, participants_count, is_broadcast } => {
                         valid_clone.fetch_add(1, Ordering::Relaxed);
@@ -291,10 +330,10 @@ async fn run(
                             ("link", &link), ("kind", type_str), ("name", &display_name),
                         ]));
                         let db = db_clone.lock().await;
-                        db.execute(
+                        if db.execute(
                             "INSERT INTO links (link, entity_type, entity_id, username, title, participants_count, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'valid')",
                             params![link, type_str, id, username, title, *participants_count as i64],
-                        ).ok();
+                        ).is_err() { failure = Some("result_write"); }
                     }
                     CheckResult::PrivateGroup { title, link: orig_link } => {
                         valid_clone.fetch_add(1, Ordering::Relaxed);
@@ -303,10 +342,10 @@ async fn run(
                             ("link", orig_link), ("kind", "private_group"), ("name", title),
                         ]));
                         let db = db_clone.lock().await;
-                        db.execute(
+                        if db.execute(
                             "INSERT INTO links (link, entity_type, title, status) VALUES (?1, 'private_group', ?2, 'valid')",
                             params![orig_link, title],
-                        ).ok();
+                        ).is_err() { failure = Some("result_write"); }
                     }
                     CheckResult::Invalid => {
                         invalid_clone.fetch_add(1, Ordering::Relaxed);
@@ -314,10 +353,10 @@ async fn run(
                             ("idx", &(idx + 1).to_string()), ("total", &total.to_string()), ("link", &link),
                         ]));
                         let db = db_clone.lock().await;
-                        db.execute(
+                        if db.execute(
                             "INSERT INTO links (link, entity_type, status) VALUES (?1, 'unknown', 'invalid')",
                             params![link],
-                        ).ok();
+                        ).is_err() { failure = Some("result_write"); }
                     }
                     CheckResult::Skipped(reason) => {
                         skipped_clone.fetch_add(1, Ordering::Relaxed);
@@ -325,13 +364,21 @@ async fn run(
                             ("idx", &(idx + 1).to_string()), ("total", &total.to_string()), ("link", &link), ("reason", reason.as_str()),
                         ]));
                         let db = db_clone.lock().await;
-                        db.execute(
+                        if db.execute(
                             "INSERT INTO links (link, entity_type, status) VALUES (?1, 'unknown', 'skipped')",
                             params![link],
-                        ).ok();
+                        ).is_err() { failure = Some("result_write"); }
                     }
                 }
 
+                if track {
+                    progress.record_check(&task, link, failure.map(str::to_owned));
+                } else {
+                    progress.update(&task, |r| {
+                        r.processed += 1;
+                        r.errors += usize::from(failure.is_some());
+                    });
+                }
                 let delay = random_delay(cfg_clone.delay_min, cfg_clone.delay_max);
                 let jitter = if delay > 0 { rand::random::<u32>() % 200 } else { 0 };
                 let total_delay = delay + jitter;
@@ -341,8 +388,14 @@ async fn run(
             }
         }));
     }
+    let mut worker_failed = false;
     for h in handles {
-        let _ = h.await;
+        if h.await.is_err() {
+            worker_failed = true
+        }
+    }
+    if worker_failed {
+        return Err("Worker failed".into());
     }
 
     let v = valid_count.load(Ordering::Relaxed);
@@ -647,10 +700,10 @@ fn random_delay(min: u32, max: u32) -> u32 {
     lo + (rand::random::<u32>() % (hi - lo + 1))
 }
 
-fn resolve_output_path(user_path: &str) -> PathBuf {
+pub(crate) fn resolve_output_path(user_path: &str) -> PathBuf {
     let trimmed = user_path.trim();
     if trimmed.is_empty() {
-        return PathBuf::new();
+        return crate::profile::root().join("link_check.db");
     }
     // ensure .db extension
     let p = PathBuf::from(trimmed);

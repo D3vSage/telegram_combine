@@ -71,6 +71,7 @@ pub struct CreateChannelsConfig {
 
 #[tauri::command]
 pub async fn create_channels_start(
+    project: Option<String>,
     ids: Vec<String>,
     mut config: CreateChannelsConfig,
     max_flood_wait: u64,
@@ -84,7 +85,9 @@ pub async fn create_channels_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "create_channels".to_string(),
             t_with(

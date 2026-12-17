@@ -128,6 +128,7 @@ fn default_all() -> String {
 
 #[tauri::command]
 pub async fn reporter_start(
+    project: Option<String>,
     ids: Vec<String>,
     mut config: ReporterConfig,
     threads: Option<usize>,
@@ -147,7 +148,9 @@ pub async fn reporter_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "reporter".to_string(),
             t_with("reporter_task_name", &[("count", &ids.len().to_string())]),

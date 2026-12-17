@@ -138,6 +138,7 @@ pub struct MailingConfig {
 
 #[tauri::command]
 pub async fn mailing_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: MailingConfig,
     threads: Option<usize>,
@@ -152,7 +153,9 @@ pub async fn mailing_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "mailing".to_string(),
             t_with("mailing_task_name", &[("count", &ids.len().to_string())]),

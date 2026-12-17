@@ -183,6 +183,7 @@ impl WarmerConfig {
 
 #[tauri::command]
 pub async fn warmer_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: WarmerConfig,
     app: tauri::AppHandle,
@@ -196,7 +197,9 @@ pub async fn warmer_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "warmer".to_string(),
             t_with("warmer_task_name", &[("count", &ids.len().to_string())]),

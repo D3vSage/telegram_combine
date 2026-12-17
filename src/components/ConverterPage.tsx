@@ -1,3 +1,5 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { subscriptions } from "@/lib/subscriptions";
 import { useState, useRef, useMemo, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -159,7 +161,7 @@ export function ConverterPage() {
         setRunning(false);
         events.close();
       }));
-      await invoke("converter_start", {
+      await launch("converter_start", {
         paths, fromFormat, toFormat, outputDir: outPath, addToPanel, threads,
       });
     } catch (error) {
@@ -195,6 +197,7 @@ export function ConverterPage() {
   return (
     <div className="space-y-5">
       <p className="text-sm text-muted-foreground">{t("descriptions.converter")}</p>
+      <Presets module="Converter" disabled={running} value={{threads, fromFormat, toFormat}} defaults={{threads: 10, fromFormat: "telethon" as FormatKey, toFormat: "tdata" as FormatKey}} apply={v => { setThreads(v.threads); setFromFormat(v.fromFormat); setToFormat(v.toFormat); }} />
       {/* format selectors */}
       <div className="flex items-center gap-4 flex-wrap">
         <div className="flex flex-col gap-1">

@@ -170,6 +170,7 @@ impl AutoStopCounters {
 
 #[tauri::command]
 pub async fn inviter_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: InviterConfig,
     threads: Option<usize>,
@@ -184,7 +185,9 @@ pub async fn inviter_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "inviter".to_string(),
             t_with("inviter_task_name", &[("count", &ids.len().to_string())]),

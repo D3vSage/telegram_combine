@@ -10,6 +10,8 @@ pub(super) fn load(path: &std::path::Path) -> Vec<TaskInfo> {
     });
     for task in &mut tasks {
         if task.status.active() {
+            task.run.interrupted = true;
+            task.run.paused = false;
             task.status = TaskStatus::Failed
         }
     }

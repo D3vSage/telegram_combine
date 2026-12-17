@@ -1,6 +1,7 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Play, Square, FolderOpen } from "lucide-react";
 import { AccountPickerModal } from "@/components/AccountPickerModal";
@@ -180,7 +181,7 @@ export function CreateBotsPage() {
     setStats({ done: 0, errors: 0, inProgress: ids.length * config.botsMax });
     setRunning(true);
     try {
-      const tid = await invoke<string>("create_bots_start", {
+      const tid = await launch("create_bots_start", {
         ids,
         config: {
           name_mode: config.nameMode,
@@ -247,6 +248,7 @@ export function CreateBotsPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="CreateBots" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       <p className="text-sm text-muted-foreground">{t("descriptions.createBots")}</p>
       {/* config panel */}
       <div className="rounded-xl border border-border bg-card overflow-hidden">

@@ -69,6 +69,7 @@ struct ForwardedInfo {
 
 #[tauri::command]
 pub async fn forwarder_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: ForwarderConfig,
     app: tauri::AppHandle,
@@ -80,7 +81,9 @@ pub async fn forwarder_start(
     let tid = task_id.clone();
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "forwarder".to_string(),
             t_with("forwarder_task_name", &[("count", &ids.len().to_string())]),

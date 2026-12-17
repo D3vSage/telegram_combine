@@ -1,3 +1,5 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -417,7 +419,7 @@ export function RegistrarPage() {
         throw new Error("registrar.noEligiblePrices");
       }
       setLogs([]);
-      const id = await invoke<string>("registrar_start", { config: {
+      const id = await launch("registrar_start", { config: {
         sms_provider: { kind: provider, api_key: apiKey, endpoint: customEndpoint || null, http_proxy: null },
         number_request: { country: selectedCountries[0], service: "telegram", operator: null, max_price: maximum },
         attempts, attempt_count: countMode === "count" ? quantity : null, random_names: nameMode === "random",
@@ -473,6 +475,7 @@ export function RegistrarPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="Registrar" disabled={running} value={{manualLocale, registrationLanguage, stopOnPriceChange}} defaults={{manualLocale: false, registrationLanguage: "en" as "ru" | "en", stopOnPriceChange: true}} apply={v => { setManualLocale(v.manualLocale); setRegistrationLanguage(v.registrationLanguage); setStopOnPriceChange(v.stopOnPriceChange); }} />
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <p className="text-sm text-muted-foreground">

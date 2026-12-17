@@ -44,6 +44,7 @@ pub struct UserLookupConfig {
 
 #[tauri::command]
 pub async fn user_lookup_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: UserLookupConfig,
     app: tauri::AppHandle,
@@ -57,7 +58,9 @@ pub async fn user_lookup_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "user_lookup".to_string(),
             t_with(

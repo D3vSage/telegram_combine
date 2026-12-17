@@ -318,3 +318,16 @@ input[type="number"]::-webkit-outer-spin-button {
   width: 12px;
   height: 12px;
 }
+
+@layer components {
+  .ops { @apply text-sm text-foreground; }
+  .ops summary { @apply cursor-pointer font-medium text-primary; }
+  .ops :is(input:not([type="checkbox"]):not([type="file"]), select, textarea) {
+    @apply min-w-0 max-w-full border border-border rounded-md bg-background px-2 py-1.5;
+  }
+  .ops button { @apply rounded-md border border-border bg-card px-3 py-1.5 text-sm transition hover:border-primary disabled:opacity-40 disabled:cursor-not-allowed; }
+  .ops button[aria-pressed="true"], .ops button.primary { @apply bg-primary text-primary-foreground border-primary; }
+  .ops .row { @apply flex flex-wrap items-center gap-2; }
+  .ops .panel { @apply rounded-xl border border-border p-4 bg-card space-y-3; }
+  .ops small { @apply text-xs text-muted-foreground; }
+}

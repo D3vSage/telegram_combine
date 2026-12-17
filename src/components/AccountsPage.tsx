@@ -1,3 +1,7 @@
+import { matches } from "@/lib/workspace";
+import { useWorkspace } from "./operations/store";
+import { Projects } from "./operations/Projects";
+import { launch } from "@/components/operations/launch";
 import { ResolveSelection, type ConflictReview } from "@/components/accounts/ResolveSelection";
 import { indexAccounts, searchTerm, retainSelection } from "@/lib/accountSearch";
 import { selectionConflicts } from "@/lib/selection";
@@ -67,6 +71,7 @@ const agingLabels: Record<AgingFilter, string> = {
 export function AccountsPage({ active = true }: { active?: boolean }) {
   const t = useT();
   const geoOptions = useMemo(() => buildGeoOptions(), [t]);
+  const [cardId, setCardId] = useState("");
   const [accounts, setAccounts] = useState<AccountData[]>([]);
   const [stats, setStats] = useState<AccountsStats>({ total: 0, clean: 0, restricted: 0 });
   const [roles, setRoles] = useState<string[]>([]);
@@ -240,9 +245,12 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
 
   const searching = Boolean(search);
   const searchable = useMemo(() => searching ? indexAccounts(accounts) : [], [accounts, searching]);
+  const scope = useWorkspace();
+  useEffect(() => { setSelected(new Set()); setPage(0); }, [scope.accounts, scope.filter]);
   const filtered = useMemo(() => {
     const query = searchTerm(search);
     return accounts.filter((a, index) => {
+      if (!matches(scope.accounts[a.id], scope.filter)) return false;
       if (roleFilter !== "all" && a.role !== roleFilter) return false;
       if (geoFilter !== "all") {
         if (geoFilter === "cis" && !CIS_COUNTRIES.includes(a.geo)) return false;
@@ -302,7 +310,7 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
       }
       return true;
     });
-  }, [accounts, searchable, roleFilter, geoFilter, agingFilter, search, filterPremium, filterTwoFa, filterHasUsername, filterDetailedStatus, filterIdMin, filterIdMax]);
+  }, [scope, accounts, searchable, roleFilter, geoFilter, agingFilter, search, filterPremium, filterTwoFa, filterHasUsername, filterDetailedStatus, filterIdMin, filterIdMax]);
 
   const [sortCol, setSortCol] = useState<string | null>(null);
   const [sortAsc, setSortAsc] = useState(true);
@@ -417,12 +425,13 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
         setNoProxyWarning(true);
         return;
       }
-      await invoke("enqueue_validate", { ids, checkRestrictions, check2fa, checkAging: true, threads: validateThreads });
+      await launch("enqueue_validate", { ids, checkRestrictions, check2fa, checkAging: true, threads: validateThreads });
       setValidatingIds(new Set(ids));
       setValidating(true);
       setSelected(new Set());
       await refreshAccounts();
-    } catch {
+    } catch (error) {
+      if (error === "Task cancelled") return;
       toast.error(ru ? "Не удалось запустить проверку. Проверьте очередь задач." : "Could not start validation. Check the task queue.");
     } finally {
       startingValidation.current = false;
@@ -631,6 +640,7 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
       {conflicts && <ResolveSelection review={conflicts} accounts={accounts}
           onCancel={() => setConflicts(null)}
           onApply={next => { setSelected(next); setConflicts(null); }} />}
+      <Projects selected={selected} card={accounts.find(a => a.id === cardId)} close={() => setCardId("")} />
       {/* stat cards */}
       <div className="grid grid-cols-3 gap-4">
         <StatBlock icon={Users} label={t("accounts.allAccounts")} value={stats.total} active />
@@ -893,7 +903,7 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
                     />
                   </div>
                   <button
-                    onClick={() => { setValidateAllDropdownOpen(false); void startValidation(accounts.map(a => a.id)); }}
+                    onClick={() => { setValidateAllDropdownOpen(false); void startValidation(filtered.map(a => a.id)); }}
                     disabled={validating}
                     className="w-full rounded-md bg-primary/10 border border-primary/30 px-3 py-1.5 text-sm font-medium text-primary hover:bg-primary/20 transition disabled:opacity-50"
                   >
@@ -1045,7 +1055,10 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
                     />
                   </td>
                   <td className="px-2 py-3 text-muted-foreground">
-                    {accountIndexMap.get(acc.id) || 0}
+                    <button className="underline" title={ru ? "Карточка" : "Details"} onClick={() => setCardId(acc.id)}>
+                      {accountIndexMap.get(acc.id) || 0} ↗
+                    </button>
+                    <div className="text-xs" style={{ color: scope.accounts[acc.id]?.color }}>{scope.accounts[acc.id]?.tags}</div>
                   </td>
                   <td className="px-3 py-3 font-mono text-xs">
                     {acc.phone ? (
@@ -1444,7 +1457,7 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
                 <button
                   onClick={async () => {
                     if (!IS_DEV) {
-                      const ids = accounts.filter((a) => a.status === "Невалид" || a.status === "Invalid").map((a) => a.id);
+                      const ids = filtered.filter((a) => a.status === "Невалид" || a.status === "Invalid").map((a) => a.id);
                       await recycle(ids);
                       await refreshAccounts();
                     }
@@ -1459,7 +1472,7 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
                 <button
                   onClick={async () => {
                     if (!IS_DEV) {
-                      const ids = accounts.filter((a) => a.status === "Невалид" || a.status === "Заморожен" || a.status === "Invalid" || a.status === "Frozen").map((a) => a.id);
+                      const ids = filtered.filter((a) => a.status === "Невалид" || a.status === "Заморожен" || a.status === "Invalid" || a.status === "Frozen").map((a) => a.id);
                       await recycle(ids);
                       await refreshAccounts();
                     }
