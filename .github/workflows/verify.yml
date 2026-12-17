@@ -25,3 +25,17 @@ jobs:
       - run: npm run build
       - run: rustup default stable-x86_64-pc-windows-msvc
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+  screens:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node tests/screens.mjs
