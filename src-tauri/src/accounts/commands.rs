@@ -1591,4 +1591,15 @@ mod import_tests {
         assert!(!storage.json_path("copy").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn roles_keep_existing_json_shape_and_errors_hide_input() {
+        let fixture = serde_json::json!({"roles":["team"],"assignments":{"item":"team"}});
+        let data: RolesData = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(serde_json::to_value(data).unwrap(), fixture);
+        for code in ["local_passcode", "invalid_json", "invalid_archive", "duplicate"] {
+            assert_eq!(import_error(code), code);
+        }
+        assert_eq!(import_error("unexpected private input"), "import_failed");
+    }
 }

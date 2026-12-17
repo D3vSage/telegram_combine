@@ -369,4 +369,60 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap()
     }
+
+    #[test]
+    fn history_keeps_active_rows_and_only_the_latest_fifty_results() {
+        let mut tasks: Vec<_> = (0..55).map(|id| TaskInfo {
+            id: id.to_string(),
+            kind: "local".into(),
+            description: String::new(),
+            status: match id {
+                0 => TaskStatus::Stopping,
+                1 => TaskStatus::Queued,
+                2 => TaskStatus::Running,
+                _ => TaskStatus::Partial,
+            },
+        }).collect();
+        trim(&mut tasks);
+        assert_eq!(tasks.len(), 53);
+        assert!(tasks[..3].iter().all(|task| task.status.active()));
+        assert_eq!(tasks[3].id, "5");
+        assert_eq!(tasks.last().unwrap().id, "54");
+    }
+
+    #[test]
+    fn task_status_wire_values_and_outcomes_are_stable() {
+        use TaskStatus::*;
+        let states = [Queued, Running, Stopping, Finished, Done, Partial, Failed, Stopped];
+        let wire = r#"["Queued","Running","Stopping","Finished","Done","Partial","Failed","Stopped"]"#;
+        assert_eq!(serde_json::to_string(&states).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<Vec<TaskStatus>>(wire).unwrap(), states);
+        assert_eq!(TaskStatus::totals(0, 0), Failed);
+        assert_eq!(TaskStatus::totals(0, 2), Failed);
+        assert_eq!(TaskStatus::totals(1, 2), Partial);
+        assert_eq!(TaskStatus::totals(2, 0), Done);
+    }
+
+    #[tokio::test]
+    async fn stale_handle_cannot_finish_a_reused_id() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let q = TaskQueue::at(2, dir.join("history.json"));
+        let start = || q.register_task("test".into(), "local".into(), String::new());
+        let first = start().await.unwrap();
+        assert!(start().await.is_err());
+        q.finish_task("test", true).await;
+        let second = start().await.unwrap();
+        drop(first);
+        assert_eq!(q.counts(), (0, 1));
+        assert!(q.stop_task("test").await);
+        assert_eq!(q.get_tasks().await.last().unwrap().status, TaskStatus::Stopping);
+        drop(second);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while q.active_count() != 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let tasks = load(&q.path);
+        assert_eq!(tasks[0].status, TaskStatus::Done);
+        assert_eq!(tasks[1].status, TaskStatus::Stopped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

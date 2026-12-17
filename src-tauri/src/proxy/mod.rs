@@ -713,3 +713,18 @@ pub async fn enqueue_validate_proxies(
 
     Ok(tid)
 }
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_proxy_list_does_not_require_check_metadata() {
+        let json = r#"{"proxies":[{"id":"test","host":"localhost","port":8000,"proxy_type":"Socks5"}]}"#;
+        let data: ProxyList = serde_json::from_str(json).unwrap();
+        assert_eq!(data.proxies[0].status, ProxyStatus::Unchecked);
+        assert_eq!(data.proxies[0].last_check, None);
+        let encoded = serde_json::to_value(data).unwrap();
+        assert_eq!(encoded["proxies"][0]["id"], "test");
+    }
+}

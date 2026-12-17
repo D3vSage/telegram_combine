@@ -124,4 +124,28 @@ mod tests {
         assert_eq!(load::<Vec<i32>>(&p, "test").unwrap(), vec![1]);
         fs::remove_dir_all(dir).unwrap()
     }
+
+    #[test]
+    fn failed_write_leaves_no_temporary_file_and_no_empty_destination() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("test.json");
+        let error = replace(&path, |out| {
+            out.write_all(b"partial")?;
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_primary_recovers_the_last_valid_backup() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("test.json");
+        save(&path, &vec![7], "test").unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(load::<Vec<u8>>(&path, "test").unwrap(), vec![7]);
+        assert!(path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
