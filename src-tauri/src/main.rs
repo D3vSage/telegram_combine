@@ -5,6 +5,7 @@
 mod debug;
 mod accounts;
 mod profile;
+mod persistence;
 mod file_ops;
 mod audio;
 mod auto_reply;
@@ -283,7 +284,13 @@ fn is_installed_notepadpp() -> bool {
 }
 
 #[tauri::command]
-fn get_stats() -> DashboardStats {
+async fn get_stats() -> Result<DashboardStats, String> {
+    tokio::task::spawn_blocking(read_dashboard_stats)
+        .await
+        .map_err(|_| "Dashboard refresh failed".to_owned())
+}
+
+fn read_dashboard_stats() -> DashboardStats {
     dbg_log!("get_stats called");
     let storage = accounts::commands::get_storage_pub();
     let accounts = std::fs::read_dir(storage.session_json_dir())
@@ -337,20 +344,15 @@ async fn get_task_queue(queue: tauri::State<'_, TaskQueue>) -> Result<Vec<queue:
 
 #[tauri::command]
 async fn get_queue_stats(queue: tauri::State<'_, TaskQueue>) -> Result<(u32, u32), String> {
-    let queued = queue.queue_size().await;
-    let running = queue.running_count().await;
-    Ok((queued, running))
+    Ok(queue.counts())
 }
 
 #[tauri::command]
 async fn get_active_task_count(
     queue: tauri::State<'_, TaskQueue>,
-    state: tauri::State<'_, Arc<Mutex<AppState>>>,
+    preparation: tauri::State<'_, checker::commands::Preparation>,
 ) -> Result<u32, String> {
-    let queued = queue.queue_size().await;
-    let running = queue.running_count().await;
-    let validating = state.lock().unwrap().validating_ids.len() as u32;
-    Ok(queued + running + validating)
+    Ok(queue.active_count() + u32::from(preparation.busy()))
 }
 
 #[tauri::command]
@@ -388,6 +390,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             i18n::set_locale,
             get_version,
+            persistence::storage_warnings,
             open_url,
             check_telegram_connectivity,
             check_installed_tools,
@@ -458,6 +461,7 @@ fn main() {
             accounts::commands::assign_role,
             accounts::recovery::delete_accounts,
             accounts::recovery::review_accounts,
+            accounts::recovery::selection_conflicts,
             accounts::recovery::restore_account,
             profile::profile_choice,
             profile::initialize_profile,

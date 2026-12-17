@@ -157,14 +157,17 @@ export function ConverterPage() {
       unDone();
     });
 
-    await invoke("converter_start", {
-      paths,
-      fromFormat,
-      toFormat,
-      outputDir: outPath,
-      addToPanel,
-      threads,
-    });
+    try {
+      await invoke("converter_start", {
+        paths, fromFormat, toFormat, outputDir: outPath, addToPanel, threads,
+      });
+    } catch (error) {
+      setRunning(false);
+      unLog();
+      unStats();
+      unDone();
+      addLog(error === "Task cancelled" ? t("common.stoppedByUser") : t("common.error"));
+    }
   };
 
   const handleStop = async () => {

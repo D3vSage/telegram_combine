@@ -48,16 +48,19 @@ pub async fn bot_parser_start(
     let task_id = uuid::Uuid::new_v4().to_string();
     let tid = task_id.clone();
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "bot_parser".to_string(),
             t_with("bot_parser_task_name", &[("count", &ids.len().to_string())]),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     tokio::spawn(async move {
+        let _registration = registration;
         let ok = run(ids, config, &app, token.clone()).await;
+        let success=ok.is_ok();
         match ok {
             Ok(_) => emit(&app, "Done"),
             Err(e) => {
@@ -67,7 +70,7 @@ pub async fn bot_parser_start(
         }
         emit(&app, "__FINISHED__");
         let queue: tauri::State<'_, TaskQueue> = app.state();
-        queue.finish_task(&task_id, true).await;
+        queue.finish_task(&task_id, success).await;
     });
 
     Ok(tid)

@@ -157,13 +157,14 @@ pub async fn auto_reply_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "auto_reply".to_string(),
             t_with("auto_reply_task_name", &[("count", &ids.len().to_string())]),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     let voice_bytes: Option<Arc<Vec<u8>>> =
         if (config.message_type == "voice" || config.use_voice) && !config.voice_path.is_empty() {
@@ -272,6 +273,7 @@ pub async fn auto_reply_start(
         };
 
     tokio::spawn(async move {
+        let _registration = registration;
         let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let total = ids.len();
         let mut handles = Vec::new();
@@ -328,7 +330,7 @@ pub async fn auto_reply_start(
         let _ = app.emit("auto-reply-log", t("done"));
 
         let queue: tauri::State<'_, TaskQueue> = app.state();
-        queue.finish_task(&task_id, true).await;
+        queue.finish_status(&task_id, crate::queue::TaskStatus::Finished).await;
     });
 
     Ok(tid)

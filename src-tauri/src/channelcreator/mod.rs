@@ -83,7 +83,7 @@ pub async fn create_channels_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "create_channels".to_string(),
@@ -92,7 +92,8 @@ pub async fn create_channels_start(
                 &[("count", &ids.len().to_string())],
             ),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     let titles = load_lines(&config.title_file_path);
     let descriptions = load_lines(&config.description_file_path);
@@ -148,6 +149,7 @@ pub async fn create_channels_start(
     let username_idx = Arc::new(AtomicUsize::new(0));
 
     tokio::spawn(async move {
+        let _registration = registration;
         let total = ids.len();
         let mut handles = Vec::new();
 
@@ -203,7 +205,7 @@ pub async fn create_channels_start(
         }
         let _ = app.emit("create-channels-log", t("done"));
         let queue: tauri::State<'_, TaskQueue> = app.state();
-        queue.finish_task(&task_id, true).await;
+        queue.finish_status(&task_id, crate::queue::TaskStatus::Finished).await;
     });
 
     Ok(tid)

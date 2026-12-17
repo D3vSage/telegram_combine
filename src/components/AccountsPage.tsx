@@ -1,3 +1,5 @@
+import { indexAccounts, searchTerm, retainSelection } from "@/lib/accountSearch";
+import { selectionConflicts } from "@/lib/selection";
 import { useI18n } from "@/i18n";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -61,7 +63,7 @@ const agingLabels: Record<AgingFilter, string> = {
   more: "more",
 };
 
-export function AccountsPage() {
+export function AccountsPage({ active = true }: { active?: boolean }) {
   const t = useT();
   const geoOptions = useMemo(() => buildGeoOptions(), [t]);
   const [accounts, setAccounts] = useState<AccountData[]>([]);
@@ -150,38 +152,50 @@ export function AccountsPage() {
 
   const IS_DEV = !("__TAURI_INTERNALS__" in window);
 
+  const revision = useRef<number | null>(null);
+  const refreshing = useRef(false);
+  const dirty = useRef(false);
   const refreshAccounts = async () => {
     if (IS_DEV) return;
-    const data = await invoke<{ accounts: AccountData[]; stats: AccountsStats }>("get_accounts_with_stats");
-    setAccounts(data.accounts);
-    setStats(data.stats);
+    if (refreshing.current) { dirty.current = true; return; }
+    refreshing.current = true;
+    try {
+      do {
+        dirty.current = false;
+        const data = await invoke<{ revision: number; accounts: AccountData[]; stats: AccountsStats } | null>(
+          "get_accounts_with_stats", { revision: revision.current });
+        if (!data) continue;
+        revision.current = data.revision;
+        setAccounts(data.accounts);
+        setStats(data.stats);
+        setSelected(prev => retainSelection(prev, data.accounts));
+      } while (dirty.current);
+    } catch { toast.error(t("common.error"), { id: "accounts-refresh" }); }
+    finally { refreshing.current = false; }
   };
 
   useEffect(() => {
-    if (IS_DEV) {
-      setAccounts([]);
-      setStats({ total: 0, clean: 0, restricted: 0 });
-      setRoles([]);
-      return;
-    }
-    refreshAccounts();
-    invoke<string[]>("get_roles").then(setRoles);
-
-    // listen for backend event signaling account data changed
-    let unlisten: (() => void) | null = null;
-    import("@tauri-apps/api/event").then(({ listen }) => {
-      listen<void>("accounts-changed", () => {
-        refreshAccounts();
-      }).then((fn) => { unlisten = fn; });
-    });
-
-    // fallback refresh every 3 seconds (covers manual json edits)
-    const interval = setInterval(refreshAccounts, 3000);
-    return () => {
-      clearInterval(interval);
-      if (unlisten) unlisten();
+    if (IS_DEV || !active) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      if (disposed || document.hidden || timer) return;
+      timer = setTimeout(() => { timer = undefined; void refreshAccounts(); }, 180);
     };
-  }, []);
+    void refreshAccounts();
+    invoke<string[]>("get_roles").then(setRoles);
+    const subscription = import("@tauri-apps/api/event").then(({ listen }) =>
+      listen<void>("accounts-changed", schedule));
+    const interval = setInterval(schedule, 5000);
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", schedule);
+      void subscription.then(remove => remove());
+    };
+  }, [active]);
 
   // poll validating ids while validation is running
   useEffect(() => {
@@ -223,8 +237,11 @@ export function AccountsPage() {
     };
   }, [validating]);
 
+  const searching = Boolean(search);
+  const searchable = useMemo(() => searching ? indexAccounts(accounts) : [], [accounts, searching]);
   const filtered = useMemo(() => {
-    return accounts.filter((a) => {
+    const query = searchTerm(search);
+    return accounts.filter((a, index) => {
       if (roleFilter !== "all" && a.role !== roleFilter) return false;
       if (geoFilter !== "all") {
         if (geoFilter === "cis" && !CIS_COUNTRIES.includes(a.geo)) return false;
@@ -244,13 +261,7 @@ export function AccountsPage() {
       if (agingFilter !== "all") {
         if (!matchAging(a.aging, agingFilter)) return false;
       }
-      if (search) {
-        const s = search.toLowerCase().replace(/^\+/, "");
-        const inPhone = a.phone.toLowerCase().includes(s);
-        const inName = a.name.toLowerCase().includes(s);
-        const inUsername = a.username.toLowerCase().includes(s);
-        if (!inPhone && !inName && !inUsername) return false;
-      }
+      if (query && !searchable[index].includes(query)) return false;
       // Premium filter
       if (filterPremium === "yes" && !a.premium) return false;
       if (filterPremium === "no" && a.premium) return false;
@@ -290,7 +301,7 @@ export function AccountsPage() {
       }
       return true;
     });
-  }, [accounts, roleFilter, geoFilter, agingFilter, search, filterPremium, filterTwoFa, filterHasUsername, filterDetailedStatus, filterIdMin, filterIdMax]);
+  }, [accounts, searchable, roleFilter, geoFilter, agingFilter, search, filterPremium, filterTwoFa, filterHasUsername, filterDetailedStatus, filterIdMin, filterIdMax]);
 
   const [sortCol, setSortCol] = useState<string | null>(null);
   const [sortAsc, setSortAsc] = useState(true);
@@ -336,6 +347,7 @@ export function AccountsPage() {
     return arr;
   }, [filtered, sortCol, sortAsc]);
 
+  useEffect(() => { setPage(p => Math.min(p, Math.max(0, Math.ceil(sorted.length / pageSize) - 1))); }, [sorted.length]);
   const allSelected = sorted.length > 0 && sorted.every((a) => selected.has(a.id));
   const hasSelection = selected.size > 0;
 
@@ -386,6 +398,15 @@ export function AccountsPage() {
     if (roleFilter === role) setRoleFilter("all");
   };
 
+  const allowBatch = async (ids: string[]) => {
+    const groups = await selectionConflicts(ids, ru);
+    if (!groups) return false;
+    if (!groups.length) return true;
+    setSelected(new Set(ids));
+    await inspect();
+    return false;
+  };
+
   const handleValidate = async () => {
     if (IS_DEV) return;
 
@@ -401,6 +422,7 @@ export function AccountsPage() {
     }
 
     const ids = Array.from(selected);
+    if (!await allowBatch(ids)) return;
     setValidatingIds(new Set(ids));
     setValidating(true);
     setSelected(new Set());
@@ -423,6 +445,7 @@ export function AccountsPage() {
       }
     }
 
+    if (!await allowBatch(ids)) return;
     setValidatingIds(new Set(ids));
     setValidating(true);
     setSelected(new Set());
@@ -433,6 +456,7 @@ export function AccountsPage() {
   const handleReauth = async () => {
     if (IS_DEV) return;
     const ids = Array.from(selected);
+    if (!await allowBatch(ids)) return;
     setReauthRunning(true);
     setSelected(new Set());
     try {
@@ -555,6 +579,16 @@ export function AccountsPage() {
       "import_accounts", { paths, format: actualFormat }
     );
 
+    const failures = results.flatMap((row, i) => {
+      if (row.success || row.error === "duplicate" || row.error === "local_passcode") return [];
+      const message = row.error === "invalid_json" ? (ru ? "Неверный JSON" : "Invalid JSON")
+        : row.error === "invalid_archive" ? (ru ? "Не удалось распаковать архив" : "Archive extraction failed")
+        : ru ? "Проверьте исходные файлы и доступ к диску" : "Check input files and disk access";
+      return ["#" + (i + 1) + " · " + message];
+    });
+    if (failures.length) toast.error((ru ? "Ошибки импорта " : "Import errors ") + failures.length + "/" + results.length, {
+      description: failures.slice(0, 8).join(" · "), closeButton: true, duration: Infinity
+    });
     // check for duplicates
     const dupeCount = results.filter((r) => !r.success && r.error === "duplicate").length;
     if (dupeCount > 0) {
@@ -1272,7 +1306,7 @@ export function AccountsPage() {
               setPendingValidateAfterDistribute(false);
               const ids = pendingValidateIds.length > 0 ? pendingValidateIds : accounts.map(a => a.id);
               setPendingValidateIds([]);
-              if (ids.length > 0 && !IS_DEV) {
+              if (ids.length > 0 && !IS_DEV && await allowBatch(ids)) {
                 setValidating(true);
                 setValidatingIds(new Set(ids));
                 setSelected(new Set());

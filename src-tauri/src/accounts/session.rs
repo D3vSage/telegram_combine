@@ -95,12 +95,6 @@ impl AccountJson {
         let json: Self = serde_json::from_str(&content).map_err(|e| {
             crate::i18n::t_with("session_parse_json_error", &[("error", &e.to_string())])
         })?;
-        dbg_log!(
-            "AccountJson: app_id={} phone='{}' status='{}'",
-            json.app_id,
-            json.phone,
-            json.status
-        );
         Ok(json)
     }
 
@@ -109,9 +103,10 @@ impl AccountJson {
         let content = serde_json::to_string_pretty(self).map_err(|e| {
             crate::i18n::t_with("session_serialize_error", &[("error", &e.to_string())])
         })?;
-        std::fs::write(path, content).map_err(|e| {
+        crate::persistence::replace(path,|file| std::io::Write::write_all(file,content.as_bytes())).map_err(|e| {
             crate::i18n::t_with("session_write_json_error", &[("error", &e.to_string())])
         })?;
+        super::commands::invalidate_accounts_cache();
         if let Some(handle) = crate::get_app_handle() {
             use tauri::Emitter;
             let _ = handle.emit("accounts-changed", ());

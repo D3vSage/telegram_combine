@@ -96,7 +96,7 @@ pub async fn account_actions_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "account_actions".to_string(),
@@ -105,7 +105,8 @@ pub async fn account_actions_start(
                 &[("count", &ids.len().to_string())],
             ),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     // backend validation: username list must have enough entries
     if config.change_username
@@ -143,6 +144,7 @@ pub async fn account_actions_start(
     let username_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     tokio::spawn(async move {
+        let _registration = registration;
         // Create shared actions SQLite DB for this session
         let db_dir = crate::profile::root()
             .join("actions");
@@ -208,7 +210,7 @@ pub async fn account_actions_start(
                     Ok(_) => {
                         let _ =
                             app_clone.emit("account-actions-log", format!("__DONE__:{}", i + 1));
-                        false
+                        true
                     }
                     Err(e) => {
                         crate::accounts::commands::check_and_mark_dead_session(&e, &id);
@@ -219,7 +221,7 @@ pub async fn account_actions_start(
                                 "[{}/{}] {}",
                                 i + 1,
                                 total,
-                                t_with("actions_error_generic", &[("error", &e)])
+                                t("error")
                             )
                         };
                         let _ = app_clone.emit("account-actions-log", msg);
@@ -229,14 +231,15 @@ pub async fn account_actions_start(
             }));
         }
 
+        let mut ok=0u32;
         for h in handles {
-            if let Ok(_) = h.await {}
+            if let Ok(true)=h.await {ok+=1;}
         }
 
         let _ = app_arc.emit("account-actions-log", t("done"));
 
         let queue: tauri::State<'_, TaskQueue> = app_arc.state();
-        queue.finish_task(&task_id, true).await;
+        queue.finish_status(&task_id,crate::queue::TaskStatus::totals(ok,total as u32-ok)).await;
     });
 
     Ok(tid)

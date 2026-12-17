@@ -70,6 +70,9 @@ lazy_static::lazy_static! {
         m.insert("parser_thread_start", "начинаю: {target}");
         m.insert("parser_thread_done", "готово: +{count} пользователей");
         m.insert("parser_export_txt", "Экспорт TXT: {path}...");
+        m.insert("storage_write_failed", "Запись не выполнена. Проверьте путь, свободное место и права доступа.");
+        m.insert("storage_duplicate", "Сессия уже есть в списке");
+        m.insert("storage_partial", "Экспорт завершён, часть записей не добавлена в панель");
         m.insert("parser_txt_exported", "TXT экспортирован: {path}");
         m.insert("parser_total", "Итого: {done} групп обработано, {total} уникальных пользователей");
         m.insert("parser_no_filter", "не выбран ни один фильтр участников");
@@ -1107,6 +1110,9 @@ lazy_static::lazy_static! {
         m.insert("parser_thread_start", "starting: {target}");
         m.insert("parser_thread_done", "done: +{count} users");
         m.insert("parser_export_txt", "Exporting TXT: {path}...");
+        m.insert("storage_write_failed", "Write failed. Check destination, free space and permissions.");
+        m.insert("storage_duplicate", "Session already exists");
+        m.insert("storage_partial", "Export finished but some entries were not added to the panel");
         m.insert("parser_txt_exported", "TXT exported: {path}");
         m.insert("parser_total", "Total: {done} groups processed, {total} unique users");
         m.insert("parser_no_filter", "no member filter selected");

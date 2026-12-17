@@ -56,7 +56,7 @@ pub async fn user_lookup_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "user_lookup".to_string(),
@@ -65,10 +65,12 @@ pub async fn user_lookup_start(
                 &[("count", &ids.len().to_string())],
             ),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     let cfg = Arc::new(config);
     tokio::spawn(async move {
+        let _registration = registration;
         let result = run(ids, cfg.clone(), &app, token.clone()).await;
         match &result {
             Ok(_) => {

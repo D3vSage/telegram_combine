@@ -1,3 +1,4 @@
+use crate::queue::TaskStatus;
 // converter: any input format -> common (auth_key, dc_id, user_id) -> any output format
 // readers/writers reused from session/pyro/tdata modules
 
@@ -381,39 +382,46 @@ pub fn add_to_panel(acc: &CommonAccount) -> Result<String, String> {
 
     let id = uuid::Uuid::new_v4().to_string();
 
-    let session = TelethonSession {
-        dc_id: acc.dc_id,
-        server_address: dc_host_from_config(acc.dc_id),
-        port: 443,
-        auth_key: acc.auth_key.clone(),
-    };
-    session.to_file(&storage.session_path(&id))?;
-
-    let cfg = crate::get_app_config();
-    let dev = crate::accounts::devices::generate_random_device();
-    let json = crate::accounts::session::AccountJson {
-        app_id: cfg.app_id,
-        app_hash: cfg.app_hash.clone(),
-        sdk: dev.sdk,
-        device: dev.device,
-        app_version: dev.app_version,
-        lang_pack: "en".to_string(),
-        system_lang_pack: "en-US".to_string(),
-        user_id: acc.user_id,
-        ..Default::default()
-    };
-    json.to_file(&storage.json_path(&id))?;
-
-    // only write tdata if user_id is known
-    if acc.user_id != 0 {
-        let tdata_acc = tdata_fmt::TDataAccount {
+    let saved = (|| -> Result<(), String> {
+        let session = TelethonSession {
             dc_id: acc.dc_id,
-            user_id: acc.user_id,
+            server_address: dc_host_from_config(acc.dc_id),
+            port: 443,
             auth_key: acc.auth_key.clone(),
         };
-        let _ = tdata_fmt::write_tdata(&storage.tdata_dir(&id), &tdata_acc);
-    }
+        session.to_file(&storage.session_path(&id))?;
 
+        let cfg = crate::get_app_config();
+        let dev = crate::accounts::devices::generate_random_device();
+        let json = crate::accounts::session::AccountJson {
+            app_id: cfg.app_id,
+            app_hash: cfg.app_hash.clone(),
+            sdk: dev.sdk,
+            device: dev.device,
+            app_version: dev.app_version,
+            lang_pack: "en".to_string(),
+            system_lang_pack: "en-US".to_string(),
+            user_id: acc.user_id,
+            ..Default::default()
+        };
+        json.to_file(&storage.json_path(&id))?;
+
+        // only write tdata if user_id is known
+        if acc.user_id != 0 {
+            let tdata_acc = tdata_fmt::TDataAccount {
+                dc_id: acc.dc_id,
+                user_id: acc.user_id,
+                auth_key: acc.auth_key.clone(),
+            };
+            tdata_fmt::write_tdata(&storage.tdata_dir(&id), &tdata_acc)?;
+        }
+
+        Ok(())
+    })();
+    if let Err(error) = saved {
+        crate::accounts::import::cleanup_partial_import(&storage, &id);
+        return Err(error);
+    }
     Ok(id)
 }
 
@@ -425,8 +433,8 @@ pub async fn run_conversion(
     add_to_panel_flag: bool,
     threads: u32,
     app: &AppHandle,
-    token: &AtomicBool,
-) {
+    token: &Arc<AtomicBool>,
+) -> TaskStatus {
     let emit = |msg: String| {
         let _ = app.emit("converter-log", msg);
     };
@@ -434,13 +442,12 @@ pub async fn run_conversion(
     if matches!(to_format, Format::TdataZip) {
         emit(t("converter_tdatazip_unsupported_target"));
         let _ = app.emit("converter-done", "0/0");
-        return;
+        return TaskStatus::Failed;
     }
 
     // authkey -> authkey special case: just ensure dc_id is present
     if from_format == Format::AuthKey && to_format == Format::AuthKey {
-        run_authkey_to_authkey(&paths, &output_dir, threads, &app, token).await;
-        return;
+        return run_authkey_to_authkey(&paths, &output_dir, threads, &app, token).await;
     }
 
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
@@ -460,13 +467,17 @@ pub async fn run_conversion(
 
     if accounts.is_empty() {
         let _ = app.emit("converter-done", "0/0");
-        return;
+        return TaskStatus::Failed;
     }
 
     // for authkey output, ensure parent dir exists; for others, create output dir
     if to_format == Format::AuthKey {
         if let Some(parent) = output_dir.parent() {
-            std::fs::create_dir_all(parent).ok();
+            if std::fs::create_dir_all(parent).is_err() {
+                emit(t("storage_write_failed"));
+                let _ = app.emit("converter-done", "0/0");
+                return TaskStatus::Failed;
+            }
         }
     } else {
         if let Err(e) = std::fs::create_dir_all(&output_dir) {
@@ -475,11 +486,12 @@ pub async fn run_conversion(
                 &[("error", &e.to_string())],
             ));
             let _ = app.emit("converter-done", "0/0");
-            return;
+            return TaskStatus::Failed;
         }
     }
 
     let success = Arc::new(AtomicU32::new(0));
+    let incomplete = Arc::new(AtomicU32::new(0));
     let errors = Arc::new(AtomicU32::new(0));
     let concurrency = (threads.max(1).min(1000)) as usize;
     let sem = Arc::new(Semaphore::new(concurrency));
@@ -495,9 +507,14 @@ pub async fn run_conversion(
         let out = output_dir.clone();
         let success = success.clone();
         let errors = errors.clone();
+        let incomplete = incomplete.clone();
+        let running = token.clone();
 
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.unwrap();
+            if !running.load(Ordering::Acquire) {
+                return;
+            }
 
             let res = tokio::task::spawn_blocking({
                 let acc = acc.clone();
@@ -508,17 +525,11 @@ pub async fn run_conversion(
             .unwrap_or_else(|e| Err(format!("join error: {e}")));
 
             match res {
-                Ok(p) => {
+                Ok(_) => {
                     success.fetch_add(1, Ordering::Relaxed);
                     let _ = app.emit(
                         "converter-log",
-                        format!(
-                            "[{}/{}] {} -> {}",
-                            i + 1,
-                            total,
-                            t("converter_ok_short"),
-                            p.display()
-                        ),
+                        format!("[{}/{}] {}", i + 1, total, t("converter_ok_short")),
                     );
                     let _ = app.emit("converter-stats", "ok");
 
@@ -531,26 +542,19 @@ pub async fn run_conversion(
                                 );
                             }
                             Err(e) => {
-                                let _ = app.emit(
-                                    "converter-log",
-                                    t_with("converter_not_added_to_panel", &[("error", &e)]),
-                                );
+                                incomplete.fetch_add(1, Ordering::Relaxed);
+                                let reason = t(if e == "duplicate" { "storage_duplicate" } else { "storage_write_failed" });
+                                let message = t_with("converter_not_added_to_panel", &[("error", &reason)]);
+                                let _ = app.emit("converter-log", format!("[{}/{}] {}", i + 1, total, message));
                             }
                         }
                     }
                 }
-                Err(e) => {
+                Err(_) => {
                     errors.fetch_add(1, Ordering::Relaxed);
                     let _ = app.emit(
                         "converter-log",
-                        format!(
-                            "[{}/{}] {} ({}): {}",
-                            i + 1,
-                            total,
-                            t("error"),
-                            acc.source_name,
-                            e
-                        ),
+                        format!("[{}/{}] {}", i + 1, total, t("storage_write_failed")),
                     );
                     let _ = app.emit("converter-stats", "err");
                 }
@@ -559,7 +563,9 @@ pub async fn run_conversion(
     }
 
     for h in handles {
-        let _ = h.await;
+        if h.await.is_err() {
+            errors.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     if add_to_panel_flag {
@@ -575,7 +581,12 @@ pub async fn run_conversion(
             &[("ok", &s.to_string()), ("err", &e.to_string())],
         ),
     );
+    let missing = incomplete.load(Ordering::Relaxed);
+    if missing > 0 {
+        emit(format!("{} ({missing})", t("storage_partial")));
+    }
     let _ = app.emit("converter-done", format!("{}/{}", s, e));
+    TaskStatus::totals(s, e + missing)
 }
 
 // helpers
@@ -686,10 +697,10 @@ fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
         }
         let out = dest.join(entry.enclosed_name().ok_or("invalid archive path")?);
         if entry.is_dir() {
-            std::fs::create_dir_all(&out).ok();
+            std::fs::create_dir_all(&out).map_err(|_| t("storage_write_failed"))?;
         } else {
             if let Some(parent) = out.parent() {
-                std::fs::create_dir_all(parent).ok();
+                std::fs::create_dir_all(parent).map_err(|_| t("storage_write_failed"))?;
             }
             let mut f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
             let written = std::io::copy(&mut entry, &mut f).map_err(|e| e.to_string())?;
@@ -706,7 +717,7 @@ async fn run_authkey_to_authkey(
     threads: u32,
     app: &AppHandle,
     token: &AtomicBool,
-) {
+) -> TaskStatus {
     let emit = |msg: String| {
         let _ = app.emit("converter-log", msg);
     };
@@ -717,11 +728,13 @@ async fn run_authkey_to_authkey(
 
     for path_str in paths {
         if !token.load(Ordering::Relaxed) {
-            return;
+            let _ = app.emit("converter-done", "0/0");
+            return TaskStatus::Stopped;
         }
         let content = match std::fs::read_to_string(path_str) {
             Ok(c) => c,
             Err(e) => {
+                total_lines += 1;
                 emit(t_with(
                     "converter_read_error",
                     &[("path", path_str), ("error", &e.to_string())],
@@ -822,33 +835,31 @@ async fn run_authkey_to_authkey(
         }
     }
 
-    // write output
-    if let Some(parent) = output_file.parent() {
-        std::fs::create_dir_all(parent).ok();
+    if !token.load(Ordering::Acquire) || complete_lines.is_empty() {
+        let _ = app.emit("converter-done", format!("0/{total_lines}"));
+        return TaskStatus::Failed;
     }
     let content = complete_lines.join("\n") + "\n";
-    match std::fs::write(output_file, &content) {
-        Ok(_) => emit(t_with(
-            "converter_lines_written",
-            &[
-                ("count", &complete_lines.len().to_string()),
-                ("path", &output_file.display().to_string()),
-            ],
-        )),
-        Err(e) => emit(t_with(
-            "converter_write_error_short",
-            &[("error", &e.to_string())],
-        )),
+    if crate::persistence::replace(output_file, |f| {
+        std::io::Write::write_all(f, content.as_bytes())
+    })
+    .is_err()
+    {
+        emit(t("storage_write_failed"));
+        let _ = app.emit("converter-done", format!("0/{total_lines}"));
+        return TaskStatus::Failed;
     }
-
-    let _ = app.emit(
-        "converter-done",
-        format!(
-            "{}/{}",
-            complete_lines.len(),
-            total_lines - complete_lines.len()
-        ),
-    );
+    let saved = complete_lines.len();
+    let errors = total_lines.saturating_sub(saved);
+    emit(t_with(
+        "converter_lines_written",
+        &[
+            ("count", &saved.to_string()),
+            ("path", &output_file.display().to_string()),
+        ],
+    ));
+    let _ = app.emit("converter-done", format!("{saved}/{errors}"));
+    TaskStatus::totals(saved as u32, errors as u32)
 }
 
 fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
@@ -889,16 +900,18 @@ pub async fn converter_start(
     let out = std::path::PathBuf::from(&output_dir);
 
     let queue: tauri::State<'_, TaskQueue> = app_handle.state();
-    let token = queue
+    let registration = queue
         .register_task(
             "converter".to_string(),
             "converter".to_string(),
             t("converter_task_name"),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     tokio::spawn(async move {
-        run_conversion(
+        let _registration = registration;
+        let status = run_conversion(
             paths,
             from,
             to,
@@ -910,7 +923,7 @@ pub async fn converter_start(
         )
         .await;
         let queue: tauri::State<'_, TaskQueue> = app_handle.state();
-        queue.finish_task(&"converter".to_string(), true).await;
+        queue.finish_status("converter", status).await;
     });
 
     Ok(())

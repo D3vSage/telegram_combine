@@ -222,8 +222,7 @@ impl ProxyConfig {
 
 impl ProxyList {
     pub fn config_path() -> PathBuf {
-        crate::profile::root()
-            .join("proxies.json")
+        crate::profile::root().join("proxies.json")
     }
 
     pub fn load() -> Self {
@@ -252,7 +251,13 @@ impl ProxyList {
         }
         let content =
             serde_json::to_string_pretty(self).map_err(|e| format!("serialize failed: {e}"))?;
-        std::fs::write(&path, content).map_err(|e| format!("write failed: {e}"))?;
+        crate::persistence::replace(&path, |file| {
+            std::io::Write::write_all(file, content.as_bytes())
+        })
+        .map_err(|e| {
+            crate::persistence::warn("write");
+            format!("write failed: {e}")
+        })?;
         // update cache
         if let Ok(mut cache) = PROXY_CACHE.lock() {
             *cache = Some(self.clone());
@@ -319,6 +324,7 @@ pub async fn validate_proxies_batch(
     list: &mut ProxyList,
     ids: &[String],
     concurrency: usize,
+    running: Arc<std::sync::atomic::AtomicBool>,
 ) -> Vec<(String, bool)> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -342,6 +348,7 @@ pub async fn validate_proxies_batch(
         concurrency
     );
 
+    let before = list.clone();
     // mark all as Checking before starting
     for id in ids {
         if let Some(p) = list.proxies.iter_mut().find(|p| p.id == *id) {
@@ -356,11 +363,15 @@ pub async fn validate_proxies_batch(
     let mut handles = Vec::new();
 
     for (id, proxy) in proxies_to_check {
+        let running = running.clone();
         let permit = sem.clone();
         let shared = shared_list.clone();
         let ts = now_clone.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit.acquire().await.unwrap();
+            if !running.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
             let valid = validate_proxy(&proxy).await;
 
             // update status in memory
@@ -385,13 +396,13 @@ pub async fn validate_proxies_batch(
                 }
             }
 
-            (id, valid)
+            Some((id, valid))
         }));
     }
 
     let mut results = Vec::new();
     for handle in handles {
-        if let Ok(result) = handle.await {
+        if let Ok(Some(result)) = handle.await {
             results.push(result);
         }
     }
@@ -399,6 +410,13 @@ pub async fn validate_proxies_batch(
     // final save + sync back
     let final_list = shared_list.lock().await.clone();
     *list = final_list;
+    for proxy in &mut list.proxies {
+        if proxy.status == ProxyStatus::Checking {
+            if let Some(old) = before.proxies.iter().find(|p| p.id == proxy.id) {
+                proxy.status = old.status.clone();
+            }
+        }
+    }
     list.save().ok();
 
     results
@@ -675,7 +693,7 @@ pub async fn enqueue_validate_proxies(
         task_id.clone(),
         "proxy_validate".to_string(),
         crate::i18n::t_with("proxy_validate_task", &[("count", &count.to_string())]),
-        move || {
+        move |running| {
             Box::pin(async move {
                 let mut list = ProxyList::load();
                 let target_ids: Vec<String> = if ids.is_empty() {
@@ -683,11 +701,15 @@ pub async fn enqueue_validate_proxies(
                 } else {
                     ids
                 };
-                validate_proxies_batch(&mut list, &target_ids, concurrency).await;
-                Ok(())
+                let results =
+                    validate_proxies_batch(&mut list, &target_ids, concurrency, running).await;
+                crate::queue::TaskStatus::totals(
+                    results.len() as u32,
+                    target_ids.len().saturating_sub(results.len()) as u32,
+                )
             })
         },
-    );
+    )?;
 
     Ok(tid)
 }

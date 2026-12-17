@@ -10,55 +10,50 @@ use crate::proxy::ProxyList;
 
 pub use crate::check_and_mark_dead_session;
 
-// cached scan results to avoid reading all json files every 3 seconds
-static ACCOUNTS_CACHE: std::sync::LazyLock<std::sync::RwLock<AccountsCache>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(AccountsCache::default()));
-
+// Versioned snapshots avoid serializing thousands of unchanged rows on every poll.
 #[derive(Default)]
 struct AccountsCache {
     accounts: Vec<StoredAccount>,
-    last_scan: Option<std::time::Instant>,
-    dir_mtime: Option<std::time::SystemTime>,
+    stamp: Option<std::time::SystemTime>,
+    checked: Option<std::time::Instant>,
+    revision: u64,
+    generation: u64,
 }
+static CACHE: std::sync::LazyLock<std::sync::Mutex<AccountsCache>> =
+    std::sync::LazyLock::new(Default::default);
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-impl AccountsCache {
-    fn is_stale(&self, current_mtime: Option<std::time::SystemTime>) -> bool {
-        match self.last_scan {
-            None => return true,
-            Some(t) if t.elapsed() < std::time::Duration::from_millis(500) => return false,
-            _ => {}
-        }
-        current_mtime != self.dir_mtime
+fn snapshot(storage: &AccountStorage, known: Option<u64>) -> Option<(u64, Vec<StoredAccount>)> {
+    let mut cache = CACHE.lock().unwrap();
+    let generation = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    let stamp = std::fs::metadata(storage.session_json_dir())
+        .and_then(|m| m.modified())
+        .ok();
+    // Windows directory timestamps alone can miss edits to existing metadata.
+    let expired = cache
+        .checked
+        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
+    if expired || generation != cache.generation || stamp != cache.stamp {
+        cache.accounts = scan_accounts(storage);
+        cache.revision += 1;
+        cache.checked = Some(std::time::Instant::now());
+        cache.generation = generation;
+        cache.stamp = stamp;
     }
+    if known == Some(cache.revision) {
+        return None;
+    }
+    Some((cache.revision, cache.accounts.clone()))
 }
-
 fn get_cached_accounts(storage: &AccountStorage) -> Vec<StoredAccount> {
-    let dir = storage.session_json_dir();
-    let current_mtime = std::fs::metadata(&dir).ok().and_then(|m| m.modified().ok());
-    {
-        let cache = ACCOUNTS_CACHE.read().unwrap();
-        if !cache.is_stale(current_mtime) && !cache.accounts.is_empty() {
-            return cache.accounts.clone();
-        }
-    }
-    let accounts = scan_accounts(storage);
-    let mut cache = ACCOUNTS_CACHE.write().unwrap();
-    cache.accounts = accounts.clone();
-    cache.last_scan = Some(std::time::Instant::now());
-    cache.dir_mtime = current_mtime;
-    accounts
+    snapshot(storage, None).unwrap().1
 }
-
-// invalidate cache (call after mutations like import, delete, validate)
 pub fn invalidate_accounts_cache() {
-    let mut cache = ACCOUNTS_CACHE.write().unwrap();
-    cache.dir_mtime = None;
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 pub fn get_storage_pub() -> AccountStorage {
-    let base = crate::profile::root()
-        .join("accounts");
-    AccountStorage::new(&base)
+    AccountStorage::new(&crate::profile::root().join("accounts"))
 }
 
 #[derive(Serialize, Clone)]
@@ -108,6 +103,7 @@ pub struct RealAccountsStats {
 
 #[derive(Serialize)]
 pub struct AccountsWithStats {
+    pub revision: u64,
     pub accounts: Vec<StoredAccount>,
     pub stats: RealAccountsStats,
 }
@@ -151,9 +147,15 @@ pub async fn get_real_accounts_stats() -> RealAccountsStats {
 }
 
 #[tauri::command]
-pub async fn get_accounts_with_stats() -> AccountsWithStats {
-    let storage = get_storage_pub();
-    let accounts = get_cached_accounts(&storage);
+pub async fn get_accounts_with_stats(
+    revision: Option<u64>,
+) -> Result<Option<AccountsWithStats>, String> {
+    tokio::task::spawn_blocking(move || account_stats(revision))
+        .await
+        .map_err(|_| "account refresh failed".into())
+}
+fn account_stats(revision: Option<u64>) -> Option<AccountsWithStats> {
+    let (revision, accounts) = snapshot(&get_storage_pub(), revision)?;
     let total = accounts.len() as u32;
     let status_clean = crate::i18n::t("status_clean");
     let status_unchecked = crate::i18n::t("status_unchecked");
@@ -172,14 +174,15 @@ pub async fn get_accounts_with_stats() -> AccountsWithStats {
             !is_clean && !is_unchecked && !is_checking && !is_tdata
         })
         .count() as u32;
-    AccountsWithStats {
+    Some(AccountsWithStats {
+        revision,
         accounts,
         stats: RealAccountsStats {
             total,
             clean: total - restricted,
             restricted,
         },
-    }
+    })
 }
 
 #[tauri::command]
@@ -199,12 +202,12 @@ pub async fn import_accounts(paths: Vec<String>, format: String) -> Vec<Imported
 
     let mut results = Vec::new();
 
-    // load existing auth_keys for dedup
-    let existing_keys = collect_existing_auth_keys(&storage);
+    // Include successful rows of this batch in the duplicate check.
+    let mut existing_keys: std::collections::HashSet<_> =
+        collect_existing_auth_keys(&storage).into_iter().collect();
 
     for path_str in &paths {
         let path = PathBuf::from(path_str);
-        dbg_log!("import_accounts processing: {:?}", path);
 
         let result = if path.is_dir() {
             match fmt {
@@ -212,7 +215,7 @@ pub async fn import_accounts(paths: Vec<String>, format: String) -> Vec<Imported
                     append_tdata_results(
                         import::import_tdata_tree(&path, &storage),
                         &storage,
-                        &existing_keys,
+                        &mut existing_keys,
                         &mut results,
                     );
                     continue;
@@ -231,14 +234,17 @@ pub async fn import_accounts(paths: Vec<String>, format: String) -> Vec<Imported
         } else if path.extension().map(|e| e == "zip").unwrap_or(false) {
             if fmt == ImportFormat::Tdata {
                 match import::import_tdata_archive(&path, &storage) {
-                    Ok(import_results) => {
-                        append_tdata_results(import_results, &storage, &existing_keys, &mut results)
-                    }
+                    Ok(import_results) => append_tdata_results(
+                        import_results,
+                        &storage,
+                        &mut existing_keys,
+                        &mut results,
+                    ),
                     Err(e) => results.push(ImportedAccount {
                         id: String::new(),
                         success: false,
                         missing_json: false,
-                        error: Some(e),
+                        error: Some(import_error(&e)),
                         multi_account_split: false,
                     }),
                 }
@@ -272,16 +278,14 @@ pub async fn import_accounts(paths: Vec<String>, format: String) -> Vec<Imported
                 let is_dupe = if let Ok(session) =
                     super::session::TelethonSession::from_file(&session_path)
                 {
-                    existing_keys.contains(&session.auth_key)
+                    !existing_keys.insert(session.auth_key)
                 } else {
                     false
                 };
 
                 if is_dupe {
                     // remove the just-imported files
-                    std::fs::remove_file(&session_path).ok();
-                    std::fs::remove_file(storage.json_path(&id)).ok();
-                    std::fs::remove_dir_all(storage.tdata_dir(&id)).ok();
+                    import::cleanup_partial_import(&storage, &id);
                     dbg_log!("import_accounts: DUPLICATE, removed id={}", id);
                     results.push(ImportedAccount {
                         id: String::new(),
@@ -316,12 +320,11 @@ pub async fn import_accounts(paths: Vec<String>, format: String) -> Vec<Imported
                 });
             }
             Err(e) => {
-                dbg_log!("import_accounts: FAILED: {}", e);
                 results.push(ImportedAccount {
                     id: String::new(),
                     success: false,
                     missing_json: false,
-                    error: Some(e),
+                    error: Some(import_error(&e)),
                     multi_account_split: false,
                 });
             }
@@ -332,10 +335,17 @@ pub async fn import_accounts(paths: Vec<String>, format: String) -> Vec<Imported
     results
 }
 
+fn import_error(error: &str) -> String {
+    match error {
+        "local_passcode" | "invalid_json" | "invalid_archive" | "duplicate" => error.into(),
+        _ => "import_failed".into(),
+    }
+}
+
 fn append_tdata_results(
     import_results: Vec<import::TdataImportResult>,
     storage: &AccountStorage,
-    existing_keys: &[Vec<u8>],
+    existing_keys: &mut std::collections::HashSet<Vec<u8>>,
     results: &mut Vec<ImportedAccount>,
 ) {
     for import_result in import_results {
@@ -345,13 +355,11 @@ fn append_tdata_results(
                 for id in ids {
                     let session_path = storage.session_path(&id);
                     let is_dupe = super::session::TelethonSession::from_file(&session_path)
-                        .map(|session| existing_keys.contains(&session.auth_key))
+                        .map(|session| !existing_keys.insert(session.auth_key))
                         .unwrap_or(false);
 
                     if is_dupe {
-                        std::fs::remove_file(&session_path).ok();
-                        std::fs::remove_file(storage.json_path(&id)).ok();
-                        std::fs::remove_dir_all(storage.tdata_dir(&id)).ok();
+                        import::cleanup_partial_import(&storage, &id);
                         dbg_log!("import_accounts: DUPLICATE, removed id={}", id);
                         results.push(ImportedAccount {
                             id: String::new(),
@@ -372,12 +380,11 @@ fn append_tdata_results(
                 }
             }
             Err(e) => {
-                dbg_log!("import_accounts: tdata import FAILED: {}", e);
                 results.push(ImportedAccount {
                     id: String::new(),
                     success: false,
                     missing_json: false,
-                    error: Some(e),
+                    error: Some(import_error(&e)),
                     multi_account_split: false,
                 });
             }
@@ -665,7 +672,7 @@ fn export_accounts_to_folder(ids: &[String], separate_folders: bool) -> Result<S
 
     let mut used_names = std::collections::HashSet::new();
     for (index, id) in ids.iter().enumerate() {
-        crate::file_ops::safe_id(id).map_err(|e|e.to_string())?;
+        crate::file_ops::safe_id(id).map_err(|e| e.to_string())?;
         let account_dir = if separate_folders {
             let phone = AccountJson::from_file(&storage.json_path(id))
                 .map(|account| {
@@ -830,7 +837,13 @@ pub async fn validate_proxies(ids: Vec<String>, threads: Option<usize>) -> Vec<(
         ids
     };
     let concurrency = threads.unwrap_or(10).clamp(1, 1000);
-    crate::proxy::validate_proxies_batch(&mut list, &target_ids, concurrency).await
+    crate::proxy::validate_proxies_batch(
+        &mut list,
+        &target_ids,
+        concurrency,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    )
+    .await
 }
 
 // remove multiple proxies by id
@@ -1182,8 +1195,7 @@ fn chrono_now_iso() -> String {
 
 // roles stored in a separate json file
 fn roles_path() -> PathBuf {
-    crate::profile::root()
-        .join("roles.json")
+    crate::profile::root().join("roles.json")
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -1203,12 +1215,13 @@ fn load_roles_data() -> RolesData {
 }
 
 fn save_roles_data(data: &RolesData) {
-    let path = roles_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    if let Ok(content) = serde_json::to_string_pretty(data) {
-        std::fs::write(&path, content).ok();
+    if crate::persistence::replace(&roles_path(), |file| {
+        serde_json::to_writer_pretty(file, data)?;
+        Ok(())
+    })
+    .is_err()
+    {
+        crate::persistence::warn("write");
     }
 }
 
@@ -1487,8 +1500,7 @@ pub fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::
 
 #[tauri::command]
 pub fn open_accounts_folder() {
-    let base = crate::profile::root()
-        .join("accounts");
+    let base = crate::profile::root().join("accounts");
     dbg_log!("open_accounts_folder {:?}", base);
     std::fs::create_dir_all(&base).ok();
     #[cfg(target_os = "windows")]
@@ -1537,4 +1549,46 @@ pub fn read_authkey_txt(path: String) -> Result<Vec<String>, String> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
     Ok(keys)
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    #[test]
+    fn same_batch_duplicate_only_discards_new_copy() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let storage = AccountStorage::new(&dir);
+        for id in ["first", "copy"] {
+            crate::accounts::session::TelethonSession {
+                dc_id: 2,
+                server_address: "localhost".into(),
+                port: 443,
+                auth_key: vec![1; 256],
+            }
+            .to_file(&storage.session_path(id))
+            .unwrap();
+            AccountJson::default()
+                .to_file(&storage.json_path(id))
+                .unwrap();
+        }
+        let original = std::fs::read(storage.session_path("first")).unwrap();
+        let mut results = Vec::new();
+        append_tdata_results(
+            vec![Ok(vec!["first".into(), "copy".into()])],
+            &storage,
+            &mut Default::default(),
+            &mut results,
+        );
+        assert_eq!(results.len(), 2);
+        assert!(results[0].success);
+        assert_eq!(results[1].error.as_deref(), Some("duplicate"));
+        assert_eq!(
+            std::fs::read(storage.session_path("first")).unwrap(),
+            original
+        );
+        assert!(storage.json_path("first").is_file());
+        assert!(!storage.session_path("copy").exists());
+        assert!(!storage.json_path("copy").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

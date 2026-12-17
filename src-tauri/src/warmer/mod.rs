@@ -195,20 +195,22 @@ pub async fn warmer_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "warmer".to_string(),
             t_with("warmer_task_name", &[("count", &ids.len().to_string())]),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     let cfg = Arc::new(config);
     tokio::spawn(async move {
+        let _registration = registration;
         run(ids, cfg, &app, token).await;
         emit(&app, t("done"));
         let queue: tauri::State<'_, TaskQueue> = app.state();
-        queue.finish_task(&task_id, true).await;
+        queue.finish_status(&task_id, crate::queue::TaskStatus::Finished).await;
     });
 
     Ok(tid)

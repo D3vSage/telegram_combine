@@ -63,13 +63,14 @@ pub async fn create_bots_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "create_bots".to_string(),
             t_with("botcreator_task_name", &[("count", &ids.len().to_string())]),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     let names = load_lines(&config.name_file_path);
     let usernames = load_lines(&config.username_file_path);
@@ -142,6 +143,7 @@ pub async fn create_bots_start(
     let _ = app.emit("create-bots-log", format!("DB: {}", output_path.display()));
 
     tokio::spawn(async move {
+        let _registration = registration;
         let total = ids.len();
         let mut handles = Vec::new();
 
@@ -202,7 +204,7 @@ pub async fn create_bots_start(
         let _ = app.emit("create-bots-log", t("done"));
 
         let queue: tauri::State<'_, TaskQueue> = app.state();
-        queue.finish_task(&task_id, true).await;
+        queue.finish_status(&task_id, crate::queue::TaskStatus::Finished).await;
     });
 
     Ok(tid)

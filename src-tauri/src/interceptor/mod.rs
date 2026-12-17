@@ -91,7 +91,7 @@ pub async fn interceptor_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "interceptor".to_string(),
@@ -100,11 +100,13 @@ pub async fn interceptor_start(
                 &[("count", &ids.len().to_string())],
             ),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     let config = Arc::new(config);
 
     tokio::spawn(async move {
+        let _registration = registration;
         let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let total = ids.len();
         let mut handles = Vec::new();
@@ -262,7 +264,7 @@ pub async fn interceptor_start(
 
         let _ = app.emit("interceptor-log", t("done"));
         let queue: tauri::State<'_, TaskQueue> = app.state();
-        queue.finish_task(&task_id, true).await;
+        queue.finish_status(&task_id, crate::queue::TaskStatus::Finished).await;
     });
 
     Ok(tid)

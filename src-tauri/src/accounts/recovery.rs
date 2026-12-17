@@ -77,6 +77,46 @@ fn inspect(store: &AccountStorage, bin: &Path) -> io::Result<Review> {
     })
 }
 
+// A conflict never selects a winner or mutates a file. Only local row IDs cross IPC.
+fn conflicts(store: &AccountStorage, ids: Vec<String>) -> io::Result<Vec<Vec<String>>> {
+    use std::collections::BTreeSet;
+    let mut keys = BTreeMap::new();
+    let mut users = BTreeMap::new();
+    for id in ids {
+        safe_id(&id)?;
+        if let Ok(session) = TelethonSession::from_file(&store.session_path(&id)) {
+            if !session.auth_key.is_empty() {
+                keys.entry(session.auth_key)
+                    .or_insert_with(Vec::new)
+                    .push(id.clone());
+            }
+        }
+        if let Ok(json) = AccountJson::from_file(&store.json_path(&id)) {
+            if json.user_id > 0 {
+                users.entry(json.user_id).or_insert_with(Vec::new).push(id);
+            }
+        }
+    }
+    Ok(keys
+        .into_values()
+        .chain(users.into_values())
+        .filter(|g| g.len() > 1)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+#[tauri::command]
+pub async fn selection_conflicts(ids: Vec<String>) -> Result<Vec<Vec<String>>, String> {
+    if ids.len() < 2 {
+        return Ok(vec![]);
+    }
+    tokio::task::spawn_blocking(move || conflicts(&get_storage_pub(), ids))
+        .await
+        .map_err(|_| "selection check failed".to_owned())?
+        .map_err(|e| e.to_string())
+}
+
 fn bin() -> PathBuf {
     crate::profile::root().join("recycle")
 }
@@ -205,6 +245,9 @@ mod tests {
             .to_file(&s.json_path(id))
             .unwrap();
         }
+        let groups = conflicts(&s, vec!["a".into(), "b".into(), "c".into()]).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(conflicts(&s, vec!["a".into()]).unwrap().is_empty());
         let bytes = fs::read(s.session_path("a")).unwrap();
         for _ in 0..4 {
             let r = inspect(&s, &b).unwrap();

@@ -79,15 +79,17 @@ pub async fn forwarder_start(
     let task_id = uuid::Uuid::new_v4().to_string();
     let tid = task_id.clone();
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "forwarder".to_string(),
             t_with("forwarder_task_name", &[("count", &ids.len().to_string())]),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
     let cfg = Arc::new(config);
     tokio::spawn(async move {
+        let _registration = registration;
         let result = run(ids, cfg, &app, token.clone()).await;
         match &result {
             Ok(_) => {
