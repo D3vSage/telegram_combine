@@ -226,43 +226,92 @@ impl ProxyList {
     }
 
     pub fn load() -> Self {
-        if let Ok(cache) = PROXY_CACHE.lock() {
-            if let Some(ref cached) = *cache {
-                return cached.clone();
+        let mut cache = PROXY_CACHE.lock().unwrap();
+        if let Some(data) = cache.as_ref() {
+            return data.clone();
+        }
+        match crate::persistence::read_collection::<Self>(&Self::config_path(), "proxies") {
+            Ok(list) => {
+                *cache = Some(list.clone());
+                list
             }
+            Err(_) => Self::default(),
         }
-        let path = Self::config_path();
-        let list = if path.exists() {
-            let content = std::fs::read_to_string(&path).unwrap_or_default();
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            Self::default()
-        };
-        if let Ok(mut cache) = PROXY_CACHE.lock() {
-            *cache = Some(list.clone());
-        }
-        list
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
+    pub(crate) fn edit<R>(
+        action: impl FnOnce(&mut Self) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let mut cache = PROXY_CACHE.lock().map_err(|_| "proxies".to_owned())?;
+        let (updated, result) = crate::persistence::update_collection(
+            &Self::config_path(), "proxies", action,
+        )?;
+        *cache = Some(updated);
+        Ok(result)
+    }
+
+    // Only the status of rows belonging to this check may change. The user might
+    // have imported or deleted rows while a background check was in progress.
+    fn apply_statuses(&mut self, snapshot: &Self, ids: &[String]) {
+        let selected: std::collections::HashSet<_> = ids.iter().collect();
+        let changes: std::collections::HashMap<_, _> = snapshot.proxies.iter()
+            .filter(|row| selected.contains(&row.id))
+            .map(|row| (&row.id, row))
+            .collect();
+        for row in &mut self.proxies {
+            if let Some(change) = changes.get(&row.id) {
+                row.status = change.status.clone();
+                row.last_check = change.last_check.clone();
+            }
         }
-        let content =
-            serde_json::to_string_pretty(self).map_err(|e| format!("serialize failed: {e}"))?;
-        crate::persistence::replace(&path, |file| {
-            std::io::Write::write_all(file, content.as_bytes())
+    }
+
+    fn save_statuses(&self, ids: &[String]) -> Result<(), String> {
+        Self::edit(|latest| {
+            latest.apply_statuses(self, ids);
+            Ok(())
         })
-        .map_err(|e| {
-            crate::persistence::warn("write");
-            format!("write failed: {e}")
-        })?;
-        // update cache
-        if let Ok(mut cache) = PROXY_CACHE.lock() {
-            *cache = Some(self.clone());
+    }
+
+    // Commit a TXT replacement only after every non-comment line was accepted.
+    pub(crate) fn replace_type(
+        &mut self,
+        ptype: ProxyType,
+        content: &str,
+    ) -> Result<(u32, u32), String> {
+        let mut count = 0u32;
+
+        let mut replacement = self.clone();
+        replacement.proxies.retain(|p| p.proxy_type != ptype);
+        let mut skipped_dupes = 0u32;
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+
+            let mut config = crate::proxy::ProxyConfig::from_string(line)
+                .map_err(|_| "invalid_proxy_file".to_owned())?;
+            config.proxy_type = ptype.clone();
+            // check for duplicate (same host:port:user:pass)
+            let is_dupe = replacement.proxies.iter().any(|p| {
+                p.host == config.host
+                    && p.port == config.port
+                    && p.username == config.username
+                    && p.password == config.password
+            });
+            if is_dupe {
+                skipped_dupes += 1;
+                continue;
+            }
+            replacement.proxies.push(config);
+            count += 1;
         }
-        Ok(())
+        if count == 0 {
+            return Err("invalid_proxy_file".into());
+        }
+        *self = replacement;
+        Ok((count, skipped_dupes))
     }
 
     pub fn get_random(&self) -> Option<&ProxyConfig> {
@@ -355,8 +404,12 @@ pub async fn validate_proxies_batch(
             p.status = ProxyStatus::Checking;
         }
     }
-    list.save().ok();
+    if list.save_statuses(ids).is_err() {
+        *list = before;
+        return Vec::new();
+    }
 
+    let selected = Arc::new(ids.to_vec());
     let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
     let shared_list = Arc::new(tokio::sync::Mutex::new(list.clone()));
     let now_clone = now.clone();
@@ -366,6 +419,7 @@ pub async fn validate_proxies_batch(
         let running = running.clone();
         let permit = sem.clone();
         let shared = shared_list.clone();
+        let selected = selected.clone();
         let ts = now_clone.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit.acquire().await.unwrap();
@@ -392,7 +446,7 @@ pub async fn validate_proxies_batch(
                     .filter(|p| p.status != ProxyStatus::Checking)
                     .count();
                 if done_count % 5 == 0 {
-                    plist.save().ok();
+                    let _ = plist.save_statuses(&selected);
                 }
             }
 
@@ -417,7 +471,9 @@ pub async fn validate_proxies_batch(
             }
         }
     }
-    list.save().ok();
+    if list.save_statuses(ids).is_err() {
+        return Vec::new();
+    }
 
     results
 }
@@ -726,5 +782,34 @@ mod persistence_tests {
         assert_eq!(data.proxies[0].last_check, None);
         let encoded = serde_json::to_value(data).unwrap();
         assert_eq!(encoded["proxies"][0]["id"], "test");
+    }
+
+    #[test]
+    fn background_save_never_recreates_deleted_rows_or_changes_unselected_ones() {
+        let row = |id: &str| ProxyConfig {
+            id: id.into(), host: "localhost".into(), port: 8080,
+            proxy_type: ProxyType::Https, username: None, password: None,
+            status: ProxyStatus::Unchecked, last_check: None,
+        };
+        let mut snapshot = ProxyList { proxies: vec![row("a"), row("b"), row("deleted")] };
+        for item in &mut snapshot.proxies { item.status = ProxyStatus::Invalid; }
+        let mut latest = ProxyList { proxies: vec![row("a"), row("b"), row("new")] };
+        latest.apply_statuses(&snapshot, &["a".into(), "deleted".into()]);
+        assert_eq!(latest.proxies.len(), 3);
+        assert_eq!(latest.proxies[0].status, ProxyStatus::Invalid);
+        assert_eq!(latest.proxies[1].status, ProxyStatus::Unchecked);
+        assert_eq!(latest.proxies[2].id, "new");
+    }
+
+    #[test]
+    fn empty_or_broken_reimport_keeps_the_entire_previous_list() {
+        let mut list = ProxyList {
+            proxies: vec![ProxyConfig::from_string("localhost:9000").unwrap()],
+        };
+        let original = serde_json::to_value(&list).unwrap();
+        for input in ["", "# comment", "localhost:8080\nlocalhost:bad"] {
+            assert!(list.replace_type(ProxyType::Socks5, input).is_err());
+            assert_eq!(serde_json::to_value(&list).unwrap(), original);
+        }
     }
 }
