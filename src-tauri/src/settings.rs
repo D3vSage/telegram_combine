@@ -89,9 +89,7 @@ impl Default for AppSettings {
 
 impl AppSettings {
     fn path() -> std::path::PathBuf {
-        dirs::data_local_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("kastor")
+        crate::profile::root()
             .join("settings.json")
     }
 

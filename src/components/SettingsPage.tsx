@@ -14,6 +14,10 @@ interface AppSettings {
 
 export function SettingsPage() {
   const t = useT();
+  const [version, setVersion] = useState("…");
+  useEffect(() => {
+    if ("__TAURI_INTERNALS__" in window) void invoke<string>("get_version").then(setVersion);
+  }, []);
   const [settings, setSettings] = useState<AppSettings>({ allow_no_proxy: false, auto_update: false, llm_api_url: "", llm_token: "", llm_model: "", llm_api_type: "openai" });
   const [warning, setWarning] = useState(false);
   const [models, setModels] = useState<string[]>([]);
@@ -44,12 +48,6 @@ export function SettingsPage() {
     setSettings(updated);
     setWarning(false);
     if (!IS_DEV) await invoke("save_settings", { settings: updated });
-  };
-
-  const handleAutoUpdate = async () => {
-    const updated = { ...settings, auto_update: !settings.auto_update };
-    setSettings(updated);
-    if (!IS_DEV) await invoke("patch_settings", { patch: { auto_update: updated.auto_update } });
   };
 
   const handleLlmChange = async (key: keyof AppSettings, value: string) => {
@@ -113,18 +111,8 @@ export function SettingsPage() {
 
       <div className="rounded-xl border border-border bg-card p-5 space-y-4">
         <h3 className="text-sm font-semibold">{t("settings.updateSection")}</h3>
-        <label className="flex items-start gap-3 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={settings.auto_update}
-            onChange={handleAutoUpdate}
-            className="rounded border-border mt-0.5"
-          />
-          <div>
-            <div className="text-sm font-medium">{t("settings.autoUpdate")}</div>
-            <div className="text-xs text-muted-foreground mt-0.5">{t("settings.autoUpdateDesc")}</div>
-          </div>
-        </label>
+        <p className="text-sm">D3vSage/telegram_combine · v{version}</p>
+        <p className="text-xs text-muted-foreground">{t("settings.manualOnly")}</p>
       </div>
 
       {/* LLM */}

@@ -202,9 +202,7 @@ pub async fn inviter_start(
 
     // Initialize databases
     let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-    let data_dir = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("kastor")
+    let data_dir = crate::profile::root()
         .join("inviter");
     std::fs::create_dir_all(&data_dir).ok();
 

@@ -188,9 +188,7 @@ impl RegistrarDatabase {
 }
 
 pub(crate) fn registrar_directory() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("kastor")
+    crate::profile::root()
         .join("registrar")
 }
 

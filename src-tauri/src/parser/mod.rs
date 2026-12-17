@@ -1834,9 +1834,7 @@ fn resolve_output_path(user_path: &str, channel_id: &i64) -> PathBuf {
             p.with_extension("db")
         };
     }
-    let base = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("kastor")
+    let base = crate::profile::root()
         .join("parser");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

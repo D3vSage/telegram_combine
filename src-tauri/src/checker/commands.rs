@@ -1,23 +1,38 @@
 // tauri command wrappers for checker functionality
 
-use std::path::{Path, PathBuf};
+use super::scan;
+use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use tauri::Emitter;
 use tauri::{AppHandle, Manager};
 
 use super::runner::{self, CheckerOptions};
-use crate::accounts::commands::copy_dir_recursive;
+use crate::file_ops::{copy_new, copy_tree, plain};
 use crate::i18n::t_with;
 use crate::queue::TaskQueue;
 
+#[derive(Default)]
+pub struct Preparation {
+    cancel: Mutex<Option<Arc<AtomicBool>>>,
+    results: Mutex<Option<Arc<scan::Workspace>>>,
+}
+
 #[tauri::command]
-pub fn checker_scan_folder(path: String) -> u32 {
-    dbg_log!("checker_scan_folder: {:?}", path);
-    let root = Path::new(&path);
-    if !root.exists() || !root.is_dir() {
-        return 0;
+pub fn checker_cancel_prepare(state: tauri::State<'_, Preparation>) {
+    if let Some(flag) = state.cancel.lock().unwrap().as_ref() {
+        flag.store(true, Ordering::Release)
     }
-    let mut paths = Vec::new();
-    runner::collect_tdata_paths(root, &mut paths);
-    paths.len() as u32
+}
+
+#[tauri::command]
+pub async fn checker_release(state: tauri::State<'_, Preparation>) -> Result<(), String> {
+    let workspace = state.results.lock().unwrap().take();
+    tokio::task::spawn_blocking(move || drop(workspace))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -25,35 +40,54 @@ pub async fn checker_start(
     folders: Vec<String>,
     options: CheckerOptions,
     app_handle: AppHandle,
-) -> Vec<String> {
-    dbg_log!("checker_start: {} folders", folders.len());
-
-    let total = {
-        let mut paths = Vec::new();
-        for folder in &folders {
-            runner::collect_tdata_paths(Path::new(folder), &mut paths);
+    state: tauri::State<'_, Preparation>,
+) -> Result<usize, String> {
+    let flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut token = state.cancel.lock().unwrap();
+        if token.is_some() || state.results.lock().unwrap().is_some() {
+            return Err("Close existing results first".into());
         }
-        paths.len()
+        *token = Some(flag.clone());
+    }
+    let app = app_handle.clone();
+    let cancel = flag.clone();
+    let prepared = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        let workspace = scan::Workspace::create(&crate::profile::root().join("checker-work"))?;
+        let paths = scan::prepare(folders, &workspace, &cancel, &|n| {
+            let _ = app.emit("checker-progress", n);
+        })?;
+        Ok((workspace, paths))
+    })
+    .await;
+    let (workspace, paths) = {
+        let mut token = state.cancel.lock().unwrap();
+        token.take();
+        let (workspace, paths) = prepared
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if flag.load(Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        let workspace = Arc::new(workspace);
+        *state.results.lock().unwrap() = Some(workspace.clone());
+        (workspace, paths)
     };
-
+    let total = paths.len();
+    let _ = app_handle.emit("checker-prepared", total);
     let queue: tauri::State<'_, TaskQueue> = app_handle.state();
-    let task_id = uuid::Uuid::new_v4().to_string();
-    let app_clone = app_handle.clone();
-
+    let app = app_handle.clone();
     queue.enqueue(
-        task_id.clone(),
-        "checker".to_string(),
+        uuid::Uuid::new_v4().to_string(),
+        "checker".into(),
         t_with("checker_task_name", &[("count", &total.to_string())]),
-        move || {
-            let app = app_clone;
-            Box::pin(async move {
-                runner::run_checker(folders, options, app).await;
-                Ok(())
-            })
+        move || async move {
+            let _owner = workspace;
+            runner::run_checker(paths, options, app).await;
+            Ok(())
         },
     );
-
-    vec![]
+    Ok(total)
 }
 
 #[derive(serde::Deserialize)]
@@ -77,11 +111,24 @@ pub struct CheckerAccountForSort {
 pub async fn checker_sort_results(
     accounts: Vec<serde_json::Value>,
     dest_path: String,
-) -> Result<(), String> {
-    let dest = Path::new(&dest_path);
-    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    let canonical_dest = std::fs::canonicalize(dest).map_err(|e| e.to_string())?;
+) -> Result<Vec<SortRow>, String> {
+    tokio::task::spawn_blocking(move || sort(accounts, Path::new(&dest_path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
 
+#[derive(serde::Serialize)]
+pub struct SortRow {
+    status: &'static str,
+    errors: Vec<String>,
+}
+
+fn sort(accounts: Vec<serde_json::Value>, dest: &Path) -> Result<Vec<SortRow>, String> {
+    let dest = dest.canonicalize().map_err(|e| e.to_string())?;
+    if !dest.is_dir() {
+        return Err("Expected destination directory".into());
+    }
+    let batch = dest.join(format!("export-{}", uuid::Uuid::new_v4()));
     let categories: Vec<(
         &str,
         Box<dyn Fn(&CheckerAccountForSort) -> bool + Send + Sync>,
@@ -141,124 +188,140 @@ pub async fn checker_sort_results(
         ),
     ];
 
-    let parsed: Vec<CheckerAccountForSort> = accounts
-        .iter()
-        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+    let parsed: Vec<_> = accounts
+        .into_iter()
+        .map(serde_json::from_value::<CheckerAccountForSort>)
         .collect();
-
-    for account in &parsed {
-        let source = PathBuf::from(&account.source_path);
-        if source.exists() {
-            let canonical_source = std::fs::canonicalize(&source).map_err(|e| e.to_string())?;
-            if canonical_dest.starts_with(&canonical_source) {
-                return Err(
-                    "sort destination must not be inside a source account directory".into(),
-                );
-            }
-        }
-    }
-
-    for (folder_name, predicate) in &categories {
-        let matching: Vec<&CheckerAccountForSort> =
-            parsed.iter().filter(|a| predicate(a)).collect();
-        if matching.is_empty() {
+    for a in parsed.iter().flatten() {
+        if a.source_path.is_empty() {
             continue;
         }
-
-        let cat_dir = dest.join(folder_name);
-        let sessions_dir = cat_dir.join("sessions");
-        let tdatas_dir = cat_dir.join("tdatas");
-        std::fs::create_dir_all(&sessions_dir).ok();
-        std::fs::create_dir_all(&tdatas_dir).ok();
-
-        for acc in matching {
-            let src = Path::new(&acc.source_path);
-            if !src.exists() {
-                continue;
-            }
-
-            let is_session = src.extension().map(|e| e == "session").unwrap_or(false);
-
-            if is_session {
-                // Copy session to sessions/
-                let file_name = src
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let _ = std::fs::copy(src, sessions_dir.join(&file_name));
-
-                // Convert session → tdata in tdatas/
-                let session_result = crate::accounts::session::TelethonSession::from_file(src)
-                    .map(|s| (s.auth_key, s.dc_id));
-                if let Ok((auth_key, dc_id)) = session_result {
-                    let stem = src
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let user_id = acc.id;
-                    if user_id != 0 {
-                        let tdata_acc = crate::converter::tdata::TDataAccount {
-                            dc_id,
-                            user_id,
-                            auth_key,
-                        };
-                        let tdata_out =
-                            tdatas_dir.join(format!("{}_tdata", stem.trim_start_matches('+')));
-                        let _ = crate::converter::tdata::write_tdata(&tdata_out, &tdata_acc);
-                    }
-                }
-            } else {
-                // src is a tdata directory — copy to tdatas/
-                // figure out a name: if src ends with "tdata", use parent folder name
-                let tdata_name = if src.file_name().map(|n| n == "tdata").unwrap_or(false) {
-                    // copy the parent (which contains tdata/)
-                    let parent = src.parent().unwrap_or(src);
-                    let name = parent
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let dest_tdata = tdatas_dir.join(&name);
-                    let _ = copy_dir_recursive(parent, &dest_tdata);
-                    name
-                } else {
-                    let name = src
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let dest_tdata = tdatas_dir.join(&name);
-                    let _ = copy_dir_recursive(src, &dest_tdata);
-                    name
-                };
-
-                // Convert tdata → session in sessions/
-                if let Ok(tdata_accs) = crate::converter::tdata::parse_tdata(src) {
-                    for tdata_acc in &tdata_accs {
-                        let session_name = if tdata_accs.len() == 1 {
-                            format!("{}.session", tdata_name)
-                        } else {
-                            format!("{}_{}.session", tdata_name, tdata_acc.user_id)
-                        };
-                        let session = crate::accounts::session::TelethonSession {
-                            dc_id: tdata_acc.dc_id,
-                            server_address: crate::converter::dc_host_from_config(tdata_acc.dc_id),
-                            port: 443,
-                            auth_key: tdata_acc.auth_key.clone(),
-                        };
-                        let _ = session.to_file(&sessions_dir.join(&session_name));
-                    }
-                }
+        if let Ok(source) = Path::new(&a.source_path).canonicalize() {
+            if dest.starts_with(&source) {
+                return Err("Output directory inside source".into());
             }
         }
     }
-
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer").arg(dest).spawn();
+    std::fs::create_dir(&batch).map_err(|e| e.to_string())?;
+    let mut rows = Vec::new();
+    for (index, entry) in parsed.into_iter().enumerate() {
+        let a = match entry {
+            Ok(a) => a,
+            Err(e) => {
+                rows.push(SortRow {
+                    status: "failed",
+                    errors: vec![e.to_string()],
+                });
+                continue;
+            }
+        };
+        let mut errors = vec![];
+        let mut written = false;
+        for (name, predicate) in &categories {
+            if !predicate(&a) {
+                continue;
+            }
+            // Independent directories also isolate identical names and Windows case aliases.
+            let dir = batch.join(name).join(format!("account-{}", index + 1));
+            if let Err(e) = save_one(&a, &dir, &mut written) {
+                errors.push(format!("{name}: {e}"))
+            }
+        }
+        let status = match (written, errors.is_empty()) {
+            (true, true) => "saved",
+            (true, false) => "partial",
+            (false, true) => "skipped",
+            (false, false) => "failed",
+        };
+        rows.push(SortRow { status, errors });
     }
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(&batch).spawn();
+    Ok(rows)
+}
 
+fn save_one(a: &CheckerAccountForSort, dir: &Path, written: &mut bool) -> Result<(), String> {
+    use crate::accounts::session::TelethonSession;
+    use crate::converter::tdata::{self, TDataAccount};
+    if a.source_path.is_empty() {
+        return Err("Missing source".into());
+    }
+    let src = Path::new(&a.source_path);
+    let meta = plain(src).map_err(|e| e.to_string())?;
+    let sessions = dir.join("sessions");
+    let tdatas = dir.join("tdatas");
+    std::fs::create_dir_all(&sessions).map_err(|e| e.to_string())?;
+    std::fs::create_dir(&tdatas).map_err(|e| e.to_string())?;
+    if meta.is_file() && src.extension().is_some_and(|x| x == "session") {
+        copy_new(
+            src,
+            &sessions.join(src.file_name().ok_or("missing filename")?),
+        )
+        .map_err(|e| e.to_string())?;
+        *written = true;
+        if a.id == 0 {
+            return Err("Missing user ID for conversion".into());
+        }
+        let session = TelethonSession::from_file(src)?;
+        tdata::write_tdata(
+            &tdatas.join("tdata"),
+            &TDataAccount {
+                user_id: a.id,
+                dc_id: session.dc_id,
+                auth_key: session.auth_key,
+            },
+        )?;
+    } else if meta.is_dir() {
+        // Never include siblings of the selected TData directory.
+        let out = tdatas.join("tdata");
+        if let Err(e) = copy_tree(src, &out) {
+            if out.exists() {
+                *written = true;
+            }
+            return Err(e.to_string());
+        }
+        *written = true;
+        let entries = tdata::parse_tdata(src)?;
+        if entries.is_empty() {
+            return Err("No sessions in TData".into());
+        }
+        for (i, item) in entries.iter().enumerate() {
+            let session = TelethonSession {
+                dc_id: item.dc_id,
+                server_address: crate::converter::dc_host_from_config(item.dc_id),
+                port: 443,
+                auth_key: item.auth_key.clone(),
+            };
+            session.to_file(&sessions.join(format!("{}.session", i + 1)))?;
+        }
+    } else {
+        return Err("Unsupported source".into());
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sort_accounts_for_every_row_and_never_overwrites() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let input = root.join("missing.session");
+        let row = serde_json::json!({"source_path":input,"spamblock":"none","nft_tags":[],"phone888":false,"channels":[],"nft_gifts":[],"premium":false,"seed_found":false,"pass_files":[]});
+        let mut skipped = row.clone();
+        skipped["spamblock"] = "unknown".into();
+        let report = sort(vec![row.clone(), skipped, serde_json::Value::Null], &root).unwrap();
+        assert_eq!(
+            report.iter().map(|r| r.status).collect::<Vec<_>>(),
+            ["failed", "skipped", "failed"]
+        );
+        std::fs::write(input, "fixture").unwrap();
+        for _ in 0..2 {
+            let report = sort(vec![row.clone(), row.clone()], &root).unwrap();
+            assert!(report.iter().all(|r| r.status == "partial"));
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

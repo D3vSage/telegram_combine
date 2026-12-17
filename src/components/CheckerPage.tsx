@@ -69,6 +69,7 @@ export interface CheckerAccount {
 export function CheckerPage() {
   const t = useT();
   const [folders, setFolders] = useState<string[]>([]);
+  const [preparing, setPreparing] = useState(false);
   const [running, setRunning] = useState(false);
   const [logs, setLogs] = useState<string[]>([]);
   const [stats, setStats] = useState<CheckerStats>({ valid: 0, invalid: 0, pending: 0 });
@@ -135,18 +136,8 @@ export function CheckerPage() {
     if (!selected) return;
     const paths = Array.isArray(selected) ? selected : [selected];
 
-    for (const p of paths) {
-      if (folders.includes(p)) continue;
-      addLog(`Scanning: ${p}`);
-      const count = await invoke<number>("checker_scan_folder", { path: p });
-      if (count > 0) {
-        setFolders((prev) => [...prev, p]);
-        setStats((s) => ({ ...s, pending: s.pending + count }));
-        addLog(`Found ${count} accounts in ${p}`);
-      } else {
-        addLog(`No tdata folders in ${p}`);
-      }
-    }
+    setFolders(prev => Array.from(new Set([...prev, ...paths])));
+    for (const path of paths) addLog(path);
   };
 
   const handleClearFolders = () => {
@@ -165,7 +156,8 @@ export function CheckerPage() {
       return;
     }
     setRunning(true);
-    setStats({ valid: 0, invalid: 0, pending: stats.pending });
+    setPreparing(true);
+    setStats({ valid: 0, invalid: 0, pending: 0 });
     setAccounts([]);
     setInvalidCount(0);
     addLog(`${t("checker.startCheck")} (${options.threads} ${t("common.threads")})...`);
@@ -185,22 +177,33 @@ export function CheckerPage() {
         setInvalidCount((c) => c + 1);
       }
     });
+    const unProgress = await listen<number>("checker-progress", e => {
+      setStats(s => ({ ...s, pending: e.payload }));
+    });
+    const unPrepared = await listen<number>("checker-prepared", e => {
+      setPreparing(false);
+      setStats(s => ({ ...s, pending: e.payload }));
+    });
+    const cleanup = () => {
+      unLog(); unAccount(); unStats(); unProgress(); unPrepared(); unDone();
+    };
     const unDone = await listen<string>("checker-done", () => {
       setRunning(false);
+      setPreparing(false);
       setShowResults(true);
-      unLog();
-      unAccount();
-      unStats();
-      unDone();
+      cleanup();
     });
 
-    const opts = { ...options, parseAging: true, regDate: true };
-    await invoke("checker_start", { folders, options: opts });
-
-    // checker_start enqueues the task and returns immediately
-    // actual completion is signaled via "checker-done" event
-    // fallback: if no done event within 5 min after invoke returns, show results anyway
-    // (the invoke returns instantly since it just enqueues)
+    try {
+      const opts = { ...options, parseAging: true, regDate: true };
+      await invoke("checker_start", { folders, options: opts });
+    } catch (error) {
+      cleanup();
+      addLog(String(error));
+      setPreparing(false);
+      setRunning(false);
+      setStats(s => ({ ...s, pending: 0 }));
+    }
   };
 
   const allChecksKeys: (keyof CheckerOptions)[] = [
@@ -274,6 +277,9 @@ export function CheckerPage() {
           {running ? t("checker.checking") : t("checker.startCheck")}
         </button>
 
+        {preparing && <button className="rounded border px-3 py-1.5 text-sm" onClick={() => invoke("checker_cancel_prepare")}>
+          {t("checker.cancelScan")} · {stats.pending}
+        </button>}
         {/* threads */}
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <span>{t("common.threads")}:</span>
@@ -383,7 +389,13 @@ export function CheckerPage() {
         <Suspense fallback={null}>
           <CheckerResults
             open={showResults}
-            onClose={() => setShowResults(false)}
+            onClose={async () => {
+              try {
+                await invoke("checker_release");
+                setShowResults(false);
+                setAccounts([]);
+              } catch (error) { addLog(String(error)); }
+            }}
             accounts={accounts}
             invalidCount={invalidCount}
             enabledChecks={options}

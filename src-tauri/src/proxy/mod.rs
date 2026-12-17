@@ -222,9 +222,7 @@ impl ProxyConfig {
 
 impl ProxyList {
     pub fn config_path() -> PathBuf {
-        dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("kastor")
+        crate::profile::root()
             .join("proxies.json")
     }
 

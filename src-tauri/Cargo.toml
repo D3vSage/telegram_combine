@@ -14,8 +14,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 lazy_static = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "io-util", "net", "fs", "macros", "process"] }
-rusqlite = { version = "0.31", features = ["bundled"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 base64 = "0.22"
 bip39 = "2"
 uuid = { version = "1", features = ["v4"], default-features = false }
@@ -32,7 +32,7 @@ rand = "0.8"
 hex = "0.4"
 byteorder = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-phonenumber = "0.3.9"
+phonenumber = "0.3.10"
 ureq = { version = "3.3.0", features = ["json", "socks-proxy"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tokio-tungstenite = "0.24"
