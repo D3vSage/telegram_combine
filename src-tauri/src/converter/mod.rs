@@ -684,7 +684,7 @@ fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
         if total > 1024 * 1024 * 1024 {
             return Err(t("converter_unpack_over_limit"));
         }
-        let out = dest.join(entry.mangled_name());
+        let out = dest.join(entry.enclosed_name().ok_or("invalid archive path")?);
         if entry.is_dir() {
             std::fs::create_dir_all(&out).ok();
         } else {
