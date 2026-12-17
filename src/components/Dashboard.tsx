@@ -1,3 +1,5 @@
+import { recentTasks, isActive, statusColor, statusLabel, type TaskInfo } from "@/lib/taskState";
+import { storageMessage } from "@/lib/storageErrors";
 import { toast } from "sonner";
 import { useState, useEffect, useMemo, lazy, Suspense } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -173,6 +175,8 @@ export function Dashboard() {
       try {
         const next = await invoke<DashboardStats>("get_stats");
         if (!disposed) setStats(prev => prev?.accounts === next.accounts && prev.proxies === next.proxies ? prev : next);
+      } catch {
+        toast.error(t("common.error"), { id: "dashboard-refresh" });
       } finally { pending = false; }
     };
     void load();
@@ -184,14 +188,10 @@ export function Dashboard() {
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
     const check = async () => {
-      const warnings = await invoke<string[]>("storage_warnings");
+      const warnings = await invoke<string[]>("storage_warnings").catch(() => []);
       for (const kind of warnings) {
         const ru = uiLocale === "ru";
-        const message = kind === "cleanup"
-          ? (ru ? "Часть временных файлов не удалена. Проверьте права доступа." : "Some temporary files remain. Check permissions.")
-          : kind === "write"
-          ? (ru ? "Ошибка записи на диск. Проверьте свободное место и права доступа." : "Write failed. Check free space and permissions.")
-          : (ru ? "Ошибка чтения. Проверьте восстановленные данные и резервную копию." : "Read failed. Check recovered data and backup.");
+        const message = storageMessage(kind, ru);
         toast.warning(message, { id: kind, description: kind === "history" ? "task_history.json" : kind === "settings" ? "settings.json" : undefined, duration: Infinity, closeButton: true });
       }
     };
@@ -468,7 +468,7 @@ function NavBtn({
 function DashboardHome({ stats }: { stats: DashboardStats }) {
   const t = useT();
   const ru = useI18n().locale === "ru";
-  const [tasks, setTasks] = useState<{ id: string; kind: string; description: string; status: string }[]>([]);
+  const [tasks, setTasks] = useState<TaskInfo[]>([]);
   useEffect(() => {
     const IS_DEV = !("__TAURI_INTERNALS__" in window);
     if (IS_DEV) return;
@@ -481,6 +481,8 @@ function DashboardHome({ stats }: { stats: DashboardStats }) {
         const next = await invoke<typeof tasks>("get_task_queue");
         const serialized = JSON.stringify(next);
         if (previous !== serialized) { previous = serialized; setTasks(next); }
+      } catch {
+        toast.error(t("common.error"), { id: "dashboard-refresh" });
       } finally { pending = false; }
     };
     load();
@@ -512,6 +514,8 @@ function DashboardHome({ stats }: { stats: DashboardStats }) {
       "global_search": t("nav.globalSearch"),
       "account_actions": t("nav.accountActions"),
       "link_checker": t("nav.linkChecker"),
+      "proxy_validate": t("nav.proxy"),
+      "registrar": t("nav.registrar"),
       "validate": t("accounts.validation"),
       "user_lookup": t("parser.modeUserLookup"),
       "forwarder": t("nav.forwarder"),
@@ -519,31 +523,7 @@ function DashboardHome({ stats }: { stats: DashboardStats }) {
     return map[kind] || kind;
   };
 
-  const isActive = (task: typeof tasks[number]) => ["Running", "Queued", "Stopping"].includes(task.status);
-  const recent = [...tasks.filter(isActive), ...tasks.filter(task => !isActive(task)).slice(-4).reverse()];
-  const statusColor = (s: string) => {
-    switch (s) {
-      case "Done": return "oklch(0.65 0.1 150)";
-      case "Running": return "oklch(0.65 0.1 280)";
-      case "Queued": return "oklch(0.6 0.1 60)";
-      case "Failed": return "oklch(0.55 0.1 25)";
-      default: return "oklch(0.6 0.05 300)";
-    }
-  };
-
-  const statusLabel = (s: string) => {
-    switch (s) {
-      case "Done": return t("dashboard.statusDone");
-      case "Running": return t("dashboard.statusRunning");
-      case "Queued": return t("dashboard.statusQueued");
-      case "Failed": return t("dashboard.statusFailed");
-      case "Stopping": return ru ? "Останавливается" : "Stopping";
-      case "Stopped": return ru ? "Остановлено" : "Stopped";
-      case "Finished": return ru ? "Завершено · см. журнал" : "Finished · see log";
-      case "Partial": return ru ? "Частично" : "Partial";
-      default: return s;
-    }
-  };
+  const recent = recentTasks(tasks);
 
   return (
     <div className="space-y-6">
@@ -566,10 +546,12 @@ function DashboardHome({ stats }: { stats: DashboardStats }) {
                   <div className="text-xs text-muted-foreground">{localizeKind(task.kind)}</div>
                 </div>
                 <div className="flex items-center gap-2">
-                  <StatusBadge label={statusLabel(task.status)} color={statusColor(task.status)} />
+                  <StatusBadge label={statusLabel(task.status, ru, t)} color={statusColor(task.status)} />
                   {isActive(task) && task.status !== "Stopping" && <button className="text-xs text-destructive" onClick={async () => {
-                    if (await invoke<boolean>("stop_task", { taskId: task.id })) {
+                    if (await invoke<boolean>("stop_task", { taskId: task.id }).catch(() => false)) {
                       setTasks(prev => prev.map(item => item === task ? { ...item, status: "Stopping" } : item));
+                    } else {
+                      toast.error(ru ? "Остановка не подтверждена. Проверьте очередь." : "Stop not confirmed. Check the queue.");
                     }
                   }}>{t("common.stop")}</button>}
                 </div>

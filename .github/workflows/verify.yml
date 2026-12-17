@@ -20,7 +20,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run test:registrar
-      - run: node --experimental-strip-types --test src/lib/accountSearch.test.ts
+      - run: node --experimental-strip-types --test src/lib/accountSearch.test.ts src/lib/taskState.test.ts
       - run: node --test .github/scripts/check-version.test.mjs
       - run: npm run build
       - run: rustup default stable-x86_64-pc-windows-msvc
