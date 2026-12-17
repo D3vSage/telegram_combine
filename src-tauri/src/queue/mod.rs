@@ -42,6 +42,11 @@ impl TaskQueue {
         }
     }
 
+    pub async fn reload_history(&self) {
+        let mut tasks = self.tasks.lock().await;
+        if tasks.is_empty() { *tasks = load_task_history(); }
+    }
+
     // enqueue a task with semaphore slot (for checker, validate, proxy)
     pub fn enqueue<F, Fut>(&self, id: String, kind: String, description: String, work: F)
     where
@@ -184,9 +189,7 @@ impl TaskQueue {
 }
 
 fn history_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("kastor")
+    crate::profile::root()
         .join("task_history.json")
 }
 

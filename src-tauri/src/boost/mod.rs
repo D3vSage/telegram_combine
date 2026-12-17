@@ -834,9 +834,7 @@ async fn run_reactions(
     }
 
     // SQLite for reactions results
-    let data_dir = dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("kastor")
+    let data_dir = crate::profile::root()
         .join("reactions");
     std::fs::create_dir_all(&data_dir).ok();
     let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();

@@ -613,9 +613,7 @@ fn resolve_output_path(user_path: &str) -> PathBuf {
     if !trimmed.is_empty() {
         return PathBuf::from(trimmed);
     }
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("kastor")
+    crate::profile::root()
         .join("users.txt")
 }
 

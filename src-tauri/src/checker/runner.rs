@@ -32,75 +32,6 @@ pub fn is_tdata_folder(dir: &Path) -> bool {
     false
 }
 
-pub fn collect_tdata_paths(dir: &Path, out: &mut Vec<PathBuf>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            if is_tdata_folder(&p) {
-                let tdata_sub = p.join("tdata");
-                if tdata_sub.is_dir()
-                    && (tdata_sub.join("key_datas").exists()
-                        || tdata_sub.join("key_data1").exists())
-                {
-                    out.push(tdata_sub);
-                } else {
-                    out.push(p);
-                }
-            } else {
-                collect_tdata_paths(&p, out);
-            }
-        } else if p.extension().map(|e| e == "session").unwrap_or(false) {
-            out.push(p);
-        } else if p.extension().map(|e| e == "zip").unwrap_or(false) {
-            let stem = p
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase();
-            if stem == "tdata" || stem.starts_with("tdata") {
-                let temp_dir = std::env::temp_dir()
-                    .join("combine_checker")
-                    .join(uuid::Uuid::new_v4().to_string());
-                if extract_zip_to(&p, &temp_dir).is_ok() {
-                    collect_tdata_paths(&temp_dir, out);
-                }
-            }
-        }
-    }
-}
-
-pub fn extract_zip_to(zip_path: &Path, dest: &Path) -> Result<(), String> {
-    let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
-    let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if file_size > 500 * 1024 * 1024 {
-        return Err("zip too large".into());
-    }
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let mut total_extracted = 0u64;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        if total_extracted > 1024 * 1024 * 1024 {
-            return Err("protection stopped extraction: extracted >1GB".into());
-        }
-        let out_path = dest.join(entry.mangled_name());
-        if entry.is_dir() {
-            std::fs::create_dir_all(&out_path).ok();
-        } else {
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent).ok();
-            }
-            let mut out_file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
-            let written = std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
-            total_extracted += written;
-        }
-    }
-    Ok(())
-}
-
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
@@ -144,15 +75,10 @@ struct CheckerEntry {
     is_session_file: bool,
 }
 
-pub async fn run_checker(folders: Vec<String>, options: CheckerOptions, app: AppHandle) {
+pub async fn run_checker(tdata_paths: Vec<PathBuf>, options: CheckerOptions, app: AppHandle) {
     let emit = |msg: String| {
         let _ = app.emit("checker-log", msg);
     };
-
-    let mut tdata_paths = Vec::new();
-    for folder in &folders {
-        collect_tdata_paths(Path::new(folder), &mut tdata_paths);
-    }
 
     emit(t_with(
         "checker_checking_accounts",

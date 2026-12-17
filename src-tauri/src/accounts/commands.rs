@@ -56,9 +56,7 @@ pub fn invalidate_accounts_cache() {
 }
 
 pub fn get_storage_pub() -> AccountStorage {
-    let base = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("kastor")
+    let base = crate::profile::root()
         .join("accounts");
     AccountStorage::new(&base)
 }
@@ -644,44 +642,6 @@ pub async fn validate_accounts(ids: Vec<String>) -> Vec<ValidationResult> {
     results
 }
 
-// delete accounts by id - removes .session, .json, and tdata folder
-#[tauri::command]
-pub async fn delete_accounts(ids: Vec<String>) -> Result<u32, String> {
-    let storage = get_storage_pub();
-    let mut deleted = 0u32;
-
-    for id in &ids {
-        let session_path = storage.session_path(id);
-        let json_path = storage.json_path(id);
-        let tdata_path = storage.tdata_dir(id);
-
-        let mut found = false;
-        if session_path.exists() {
-            std::fs::remove_file(&session_path).ok();
-            found = true;
-        }
-        if json_path.exists() {
-            std::fs::remove_file(&json_path).ok();
-            found = true;
-        }
-        if tdata_path.exists() {
-            std::fs::remove_dir_all(&tdata_path).ok();
-            found = true;
-        }
-        if found {
-            deleted += 1;
-        }
-    }
-
-    dbg_log!(
-        "delete_accounts: deleted {} of {} requested",
-        deleted,
-        ids.len()
-    );
-    invalidate_accounts_cache();
-    Ok(deleted)
-}
-
 #[tauri::command]
 pub fn export_account(account_id: String) -> Result<String, String> {
     export_accounts_to_folder(&[account_id], false)
@@ -705,6 +665,7 @@ fn export_accounts_to_folder(ids: &[String], separate_folders: bool) -> Result<S
 
     let mut used_names = std::collections::HashSet::new();
     for (index, id) in ids.iter().enumerate() {
+        crate::file_ops::safe_id(id).map_err(|e|e.to_string())?;
         let account_dir = if separate_folders {
             let phone = AccountJson::from_file(&storage.json_path(id))
                 .map(|account| {
@@ -722,7 +683,7 @@ fn export_accounts_to_folder(ids: &[String], separate_folders: bool) -> Result<S
             };
             let mut name = base_name.clone();
             let mut duplicate = 2usize;
-            while !used_names.insert(name.clone()) {
+            while !used_names.insert(name.to_ascii_lowercase()) {
                 name = format!("{base_name}_{duplicate}");
                 duplicate += 1;
             }
@@ -738,17 +699,17 @@ fn export_accounts_to_folder(ids: &[String], separate_folders: bool) -> Result<S
         let tdata = storage.tdata_dir(id);
         let mut copied = false;
         if session.is_file() {
-            std::fs::copy(&session, account_dir.join(format!("{id}.session")))
+            crate::file_ops::copy_new(&session, &account_dir.join(format!("{id}.session")))
                 .map_err(|e| format!("copy session: {e}"))?;
             copied = true;
         }
         if json.is_file() {
-            std::fs::copy(&json, account_dir.join(format!("{id}.json")))
+            crate::file_ops::copy_new(&json, &account_dir.join(format!("{id}.json")))
                 .map_err(|e| format!("copy account json: {e}"))?;
             copied = true;
         }
         if tdata.is_dir() {
-            copy_dir_recursive(&tdata, &account_dir.join("tdata"))
+            crate::file_ops::copy_tree(&tdata, &account_dir.join("tdata"))
                 .map_err(|e| format!("copy tdata: {e}"))?;
             copied = true;
         }
@@ -895,9 +856,7 @@ pub async fn remove_proxies(ids: Vec<String>) -> Result<u32, String> {
 // get path to proxy txt file for manual editing
 #[tauri::command]
 pub async fn get_proxy_txt_path(proxy_type: String) -> Result<String, String> {
-    let base = dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("kastor");
+    let base = crate::profile::root();
     std::fs::create_dir_all(&base).ok();
     let filename = format!("proxies_{}.txt", proxy_type.to_lowercase());
     let path = base.join(&filename);
@@ -912,9 +871,7 @@ pub async fn get_proxy_txt_path(proxy_type: String) -> Result<String, String> {
 // reload proxies from txt file (replaces all proxies of this type)
 #[tauri::command]
 pub async fn import_proxies_from_txt(proxy_type: String) -> Result<(u32, u32), String> {
-    let base = dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("kastor");
+    let base = crate::profile::root();
     let filename = format!("proxies_{}.txt", proxy_type.to_lowercase());
     let path = base.join(&filename);
 
@@ -1225,9 +1182,7 @@ fn chrono_now_iso() -> String {
 
 // roles stored in a separate json file
 fn roles_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("kastor")
+    crate::profile::root()
         .join("roles.json")
 }
 
@@ -1467,110 +1422,6 @@ pub fn collect_existing_auth_keys_pub(storage: &AccountStorage) -> Vec<Vec<u8>> 
     collect_existing_auth_keys(storage)
 }
 
-// remove duplicate sessions (same auth_key), keeping the first found
-pub fn dedup_sessions_by_auth_key() -> u32 {
-    let storage = get_storage_pub();
-    let dir = storage.session_json_dir();
-    let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-    let mut removed = 0u32;
-
-    let mut entries: Vec<_> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            e.path()
-                .extension()
-                .map(|x| x == "session")
-                .unwrap_or(false)
-        })
-        .collect();
-    entries.sort_by_key(|e| e.path());
-
-    for entry in entries {
-        let path = entry.path();
-        if let Ok(session) = super::session::TelethonSession::from_file(&path) {
-            if !seen.insert(session.auth_key) {
-                // duplicate — remove session + json + tdata
-                let stem = path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                std::fs::remove_file(&path).ok();
-                std::fs::remove_file(storage.json_path(&stem)).ok();
-                std::fs::remove_dir_all(storage.tdata_dir(&stem)).ok();
-                removed += 1;
-                dbg_log!("dedup_sessions_by_auth_key: removed duplicate id={}", stem);
-            }
-        }
-    }
-
-    if removed > 0 {
-        invalidate_accounts_cache();
-    }
-    removed
-}
-
-// remove duplicate sessions (same user_id in json), keeping the newest (by file mtime)
-pub fn dedup_sessions_by_user_id() -> u32 {
-    let storage = get_storage_pub();
-    let dir = storage.session_json_dir();
-    let mut uid_map: std::collections::HashMap<i64, (String, std::time::SystemTime)> =
-        std::collections::HashMap::new();
-    let mut removed = 0u32;
-
-    let entries: Vec<_> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().map(|x| x == "json").unwrap_or(false))
-        .collect();
-
-    for entry in entries {
-        let path = entry.path();
-        let stem = path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        if let Ok(json) = super::session::AccountJson::from_file(&path) {
-            if json.user_id == 0 {
-                continue;
-            }
-            let mtime = std::fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-
-            if let Some((existing_stem, existing_mtime)) = uid_map.get(&json.user_id) {
-                // keep the newer one
-                let (to_remove, to_keep_stem) = if mtime > *existing_mtime {
-                    (existing_stem.clone(), stem.clone())
-                } else {
-                    (stem.clone(), existing_stem.clone())
-                };
-                std::fs::remove_file(storage.session_path(&to_remove)).ok();
-                std::fs::remove_file(storage.json_path(&to_remove)).ok();
-                std::fs::remove_dir_all(storage.tdata_dir(&to_remove)).ok();
-                removed += 1;
-                dbg_log!(
-                    "dedup_sessions_by_user_id: removed duplicate uid={} id={}",
-                    json.user_id,
-                    to_remove
-                );
-                uid_map.insert(json.user_id, (to_keep_stem, mtime.max(*existing_mtime)));
-            } else {
-                uid_map.insert(json.user_id, (stem, mtime));
-            }
-        }
-    }
-
-    if removed > 0 {
-        invalidate_accounts_cache();
-    }
-    removed
-}
-
 fn detach_proxy_from_accounts(proxy_repr: &str) {
     let storage = get_storage_pub();
     let dir = storage.session_json_dir();
@@ -1636,9 +1487,7 @@ pub fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::
 
 #[tauri::command]
 pub fn open_accounts_folder() {
-    let base = dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("kastor")
+    let base = crate::profile::root()
         .join("accounts");
     dbg_log!("open_accounts_folder {:?}", base);
     std::fs::create_dir_all(&base).ok();
@@ -1661,9 +1510,7 @@ pub fn open_file_in_editor(path: String) {
 
 #[tauri::command]
 pub fn get_authkey_txt_path() -> Result<String, String> {
-    let base = dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("kastor");
+    let base = crate::profile::root();
     std::fs::create_dir_all(&base).ok();
     let path = base.join("import_authkeys.txt");
     if !path.exists() {

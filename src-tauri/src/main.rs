@@ -4,7 +4,8 @@
 #[macro_use]
 mod debug;
 mod accounts;
-mod app_update;
+mod profile;
+mod file_ops;
 mod audio;
 mod auto_reply;
 mod boost;
@@ -365,7 +366,6 @@ fn get_validation_errors(state: tauri::State<'_, Arc<Mutex<AppState>>>) -> std::
 }
 
 fn main() {
-    app_update::apply_previous_cleanup_from_args();
     dbg_log!("=== Kastor v{} starting (DEBUG BUILD) ===", APP_VERSION);
 
     let state = Arc::new(Mutex::new(AppState {
@@ -375,15 +375,6 @@ fn main() {
 
     let task_queue = TaskQueue::new(5);
 
-    // startup dedup: remove sessions with duplicate auth_keys
-    let removed = accounts::commands::dedup_sessions_by_auth_key();
-    if removed > 0 {
-        dbg_log!(
-            "startup: removed {} duplicate sessions (by auth_key)",
-            removed
-        );
-    }
-
     dbg_log!("main: initializing tauri...");
 
     tauri::Builder::default()
@@ -391,7 +382,7 @@ fn main() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(state)
         .manage(task_queue)
-        .manage(app_update::UpdateState(Mutex::new(None)))
+        .manage(checker::commands::Preparation::default())
         .manage(accounts::auth_login::AuthSessions::new())
         .manage(registrar::manual::RegistrationSessions::new())
         .invoke_handler(tauri::generate_handler![
@@ -410,8 +401,6 @@ fn main() {
             get_active_task_count,
             get_validating_ids,
             get_validation_errors,
-            app_update::check_for_update,
-            app_update::download_and_apply_update,
             settings::get_settings,
             settings::save_settings,
             settings::patch_settings,
@@ -467,7 +456,11 @@ fn main() {
             accounts::commands::add_role,
             accounts::commands::delete_role,
             accounts::commands::assign_role,
-            accounts::commands::delete_accounts,
+            accounts::recovery::delete_accounts,
+            accounts::recovery::review_accounts,
+            accounts::recovery::restore_account,
+            profile::profile_choice,
+            profile::initialize_profile,
             accounts::commands::export_account,
             accounts::commands::export_accounts,
             accounts::commands::distribute_proxies,
@@ -475,7 +468,8 @@ fn main() {
             accounts::commands::check_accounts_have_proxy,
             accounts::commands::set_account_two_fa,
             accounts::commands::phones_to_countries,
-            checker::commands::checker_scan_folder,
+            checker::commands::checker_cancel_prepare,
+            checker::commands::checker_release,
             checker::commands::checker_start,
             checker::commands::checker_sort_results,
             converter::converter_start,
@@ -539,20 +533,6 @@ fn main() {
         .setup(|app| {
             let _ = APP_HANDLE.set(app.handle().clone());
 
-            // periodic dedup by user_id every 60s
-            let _handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                    let removed = accounts::commands::dedup_sessions_by_user_id();
-                    if removed > 0 {
-                        dbg_log!(
-                            "periodic dedup: removed {} duplicate sessions (by user_id)",
-                            removed
-                        );
-                    }
-                }
-            });
             Ok(())
         })
         .run(tauri::generate_context!())
