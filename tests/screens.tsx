@@ -110,6 +110,31 @@ async function checkStop() {
   delete window.__TAURI_INTERNALS__;
 }
 
+async function settingsRetry(Page) {
+  current = "settings failure and retry";
+  let attempts = 0;
+  window.__TAURI_INTERNALS__ = { invoke: async (name, args) => {
+    if (name === "set_locale") return;
+    if (name === "get_version") return "test";
+    if (name === "get_settings") return { allow_no_proxy: true, llm_api_url: "", llm_token: "", llm_model: "", llm_api_type: "openai" };
+    if (name === "patch_settings") {
+      check(JSON.stringify(args.patch) === '{"allow_no_proxy":false}', "unexpected patch");
+      if (++attempts === 1) throw new Error("private-input");
+      return;
+    }
+    throw new Error("unexpected command " + name);
+  }};
+  show(Page);
+  await waitFor(() => container.querySelector("input[type=checkbox]"), "load");
+  container.querySelector("input[type=checkbox]").click();
+  await waitFor(() => button("Retry save"), "write error");
+  check(!container.textContent.includes("private-input"), "error disclosed data");
+  button("Retry save").click();
+  await waitFor(() => attempts === 2 && !button("Retry save"), "retry");
+  close();
+  delete window.__TAURI_INTERNALS__;
+}
+
 async function run() {
   const pages = { Dashboard };
   for (const name of __PAGES__) pages[name] = modules["../src/components/" + name + ".tsx"][name];
@@ -125,7 +150,8 @@ async function run() {
   }
   await checkProxyScope(pages.ProxySettings);
   await checkStop();
+  await settingsRetry(pages.SettingsPage);
   check(!errors.length, errors.join(", "));
-  report.textContent = "PASS " + Object.keys(pages).length + " screens opened twice with empty data, proxy scope and stop confirmation";
+  report.textContent = "PASS " + Object.keys(pages).length + " screens opened twice with empty data, proxy scope, stop confirmation, settings retry";
 }
 run().catch(error => { report.textContent = "FAIL " + String(error); });
