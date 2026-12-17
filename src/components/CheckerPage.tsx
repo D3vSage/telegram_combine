@@ -1,3 +1,4 @@
+import { subscriptions } from "@/lib/subscriptions";
 import { useState, useRef, useEffect, lazy, Suspense } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -163,42 +164,39 @@ export function CheckerPage() {
     addLog(`${t("checker.startCheck")} (${options.threads} ${t("common.threads")})...`);
 
     // listen for real-time events
-    const unLog = await listen<string>("checker-log", (e) => {
-      addLog(e.payload);
-    });
-    const unAccount = await listen<CheckerAccount>("checker-account", (e) => {
-      setAccounts((prev) => [...prev, e.payload]);
-    });
-    const unStats = await listen<string>("checker-stats", (e) => {
-      if (e.payload === "valid") {
-        setStats((s) => ({ ...s, valid: s.valid + 1, pending: Math.max(0, s.pending - 1) }));
-      } else {
-        setStats((s) => ({ ...s, invalid: s.invalid + 1, pending: Math.max(0, s.pending - 1) }));
-        setInvalidCount((c) => c + 1);
-      }
-    });
-    const unProgress = await listen<number>("checker-progress", e => {
-      setStats(s => ({ ...s, pending: e.payload }));
-    });
-    const unPrepared = await listen<number>("checker-prepared", e => {
-      setPreparing(false);
-      setStats(s => ({ ...s, pending: e.payload }));
-    });
-    const cleanup = () => {
-      unLog(); unAccount(); unStats(); unProgress(); unPrepared(); unDone();
-    };
-    const unDone = await listen<string>("checker-done", () => {
-      setRunning(false);
-      setPreparing(false);
-      setShowResults(true);
-      cleanup();
-    });
-
+    const events = subscriptions();
     try {
+      await events.add(listen<string>("checker-log", (e) => {
+        addLog(e.payload);
+      }));
+      await events.add(listen<CheckerAccount>("checker-account", (e) => {
+        setAccounts((prev) => [...prev, e.payload]);
+      }));
+      await events.add(listen<string>("checker-stats", (e) => {
+        if (e.payload === "valid") {
+          setStats((s) => ({ ...s, valid: s.valid + 1, pending: Math.max(0, s.pending - 1) }));
+        } else {
+          setStats((s) => ({ ...s, invalid: s.invalid + 1, pending: Math.max(0, s.pending - 1) }));
+          setInvalidCount((c) => c + 1);
+        }
+      }));
+      await events.add(listen<number>("checker-progress", e => {
+        setStats(s => ({ ...s, pending: e.payload }));
+      }));
+      await events.add(listen<number>("checker-prepared", e => {
+        setPreparing(false);
+        setStats(s => ({ ...s, pending: e.payload }));
+      }));
+      await events.add(listen<string>("checker-done", () => {
+        setRunning(false);
+        setPreparing(false);
+        setShowResults(true);
+        events.close();
+      }));
       const opts = { ...options, parseAging: true, regDate: true };
       await invoke("checker_start", { folders, options: opts });
     } catch (error) {
-      cleanup();
+      events.close();
       addLog(String(error));
       setPreparing(false);
       setRunning(false);

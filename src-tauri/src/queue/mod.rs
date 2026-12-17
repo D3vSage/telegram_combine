@@ -1,6 +1,10 @@
 pub mod validate;
 
-use serde::{Deserialize, Serialize};
+mod history;
+mod task;
+
+use history::{load, trim};
+pub use task::{TaskInfo, TaskStatus};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -11,39 +15,6 @@ use std::{
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskInfo {
-    pub id: String,
-    pub kind: String,
-    pub description: String,
-    pub status: TaskStatus,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Copy)]
-pub enum TaskStatus {
-    Queued,
-    Running,
-    Stopping,
-    Finished,
-    Done,
-    Partial,
-    Failed,
-    Stopped,
-}
-impl TaskStatus {
-    fn active(self) -> bool {
-        matches!(self, Self::Running | Self::Queued | Self::Stopping)
-    }
-    pub fn totals(ok: u32, errors: u32) -> Self {
-        if ok == 0 {
-            Self::Failed
-        } else if errors == 0 {
-            Self::Done
-        } else {
-            Self::Partial
-        }
-    }
-}
-const MAX_HISTORY: usize = 50;
 struct Control {
     token: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -70,21 +41,29 @@ pub struct Registration {
     wake: Arc<Notify>,
     permit: Option<OwnedSemaphorePermit>,
 }
+impl State {
+    fn set_status(&mut self, id: &str, status: TaskStatus) {
+        if let Some(task) = self.tasks.iter_mut().rev().find(|task| task.id == id) {
+            task.status = status;
+        }
+    }
+}
+
 impl Registration {
     async fn acquire(&mut self) -> bool {
         let permit = tokio::select! {
-        biased;
-        _=self.wake.notified()=>return false,
-        permit=self.queue.semaphore.clone().acquire_owned()=>permit.expect("queue semaphore remains open")
+            biased;
+            _ = self.wake.notified() => return false,
+            permit = self.queue.semaphore.clone().acquire_owned() => {
+                permit.expect("queue semaphore remains open")
+            }
         };
         let mut state = self.queue.state.lock().unwrap();
         if !self.token.load(Ordering::Acquire) {
             return false;
         }
         self.permit = Some(permit);
-        if let Some(t) = state.tasks.iter_mut().rev().find(|t| t.id == self.id) {
-            t.status = TaskStatus::Running
-        }
+        state.set_status(&self.id, TaskStatus::Running);
         true
     }
 }
@@ -201,9 +180,7 @@ impl TaskQueue {
         }
         let stopped = !control.token.load(Ordering::Acquire);
         state.active.remove(id);
-        if let Some(t) = state.tasks.iter_mut().rev().find(|t| t.id == id) {
-            t.status = if stopped { TaskStatus::Stopped } else { status };
-        }
+        state.set_status(id, if stopped { TaskStatus::Stopped } else { status });
         trim(&mut state.tasks);
         self.writes.fetch_add(1, Ordering::Release);
         drop(state);
@@ -214,10 +191,7 @@ impl TaskQueue {
             let tasks = queue.get_tasks().await;
             let path = queue.path.clone();
             if !matches!(
-                tokio::task::spawn_blocking(move || crate::persistence::save(
-                    &path, &tasks, "history"
-                ))
-                .await,
+                tokio::task::spawn_blocking(move || history::save(&path, tasks)).await,
                 Ok(Ok(()))
             ) {
                 crate::persistence::warn("write");
@@ -246,9 +220,7 @@ impl TaskQueue {
         };
         control.token.store(false, Ordering::Release);
         control.wake.notify_one();
-        if let Some(t) = state.tasks.iter_mut().rev().find(|t| t.id == id) {
-            t.status = TaskStatus::Stopping
-        }
+        state.set_status(id, TaskStatus::Stopping);
         true
     }
     pub async fn get_tasks(&self) -> Vec<TaskInfo> {
@@ -267,35 +239,6 @@ impl TaskQueue {
         let state = self.state.lock().unwrap();
         state.active.len() as u32 + u32::from(self.writes.load(Ordering::Acquire) > 0)
     }
-}
-
-fn load(path: &std::path::Path) -> Vec<TaskInfo> {
-    let mut tasks: Vec<TaskInfo> = crate::persistence::load(path, "history").unwrap_or_else(|_| {
-        crate::persistence::warn("history");
-        Vec::new()
-    });
-    for task in &mut tasks {
-        if task.status.active() {
-            task.status = TaskStatus::Failed
-        }
-    }
-    trim(&mut tasks);
-    tasks
-}
-fn trim(tasks: &mut Vec<TaskInfo>) {
-    let mut discard = tasks
-        .iter()
-        .filter(|t| !t.status.active())
-        .count()
-        .saturating_sub(MAX_HISTORY);
-    tasks.retain(|t| {
-        if !t.status.active() && discard > 0 {
-            discard -= 1;
-            false
-        } else {
-            true
-        }
-    });
 }
 
 #[tauri::command]
@@ -368,5 +311,61 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(root).unwrap()
+    }
+
+    #[test]
+    fn history_keeps_active_rows_and_only_the_latest_fifty_results() {
+        let mut tasks: Vec<_> = (0..55).map(|id| TaskInfo {
+            id: id.to_string(),
+            kind: "local".into(),
+            description: String::new(),
+            status: match id {
+                0 => TaskStatus::Stopping,
+                1 => TaskStatus::Queued,
+                2 => TaskStatus::Running,
+                _ => TaskStatus::Partial,
+            },
+        }).collect();
+        trim(&mut tasks);
+        assert_eq!(tasks.len(), 53);
+        assert!(tasks[..3].iter().all(|task| task.status.active()));
+        assert_eq!(tasks[3].id, "5");
+        assert_eq!(tasks.last().unwrap().id, "54");
+    }
+
+    #[test]
+    fn task_status_wire_values_and_outcomes_are_stable() {
+        use TaskStatus::*;
+        let states = [Queued, Running, Stopping, Finished, Done, Partial, Failed, Stopped];
+        let wire = r#"["Queued","Running","Stopping","Finished","Done","Partial","Failed","Stopped"]"#;
+        assert_eq!(serde_json::to_string(&states).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<Vec<TaskStatus>>(wire).unwrap(), states);
+        assert_eq!(TaskStatus::totals(0, 0), Failed);
+        assert_eq!(TaskStatus::totals(0, 2), Failed);
+        assert_eq!(TaskStatus::totals(1, 2), Partial);
+        assert_eq!(TaskStatus::totals(2, 0), Done);
+    }
+
+    #[tokio::test]
+    async fn stale_handle_cannot_finish_a_reused_id() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let q = TaskQueue::at(2, dir.join("history.json"));
+        let start = || q.register_task("test".into(), "local".into(), String::new());
+        let first = start().await.unwrap();
+        assert!(start().await.is_err());
+        q.finish_task("test", true).await;
+        let second = start().await.unwrap();
+        drop(first);
+        assert_eq!(q.counts(), (0, 1));
+        assert!(q.stop_task("test").await);
+        assert_eq!(q.get_tasks().await.last().unwrap().status, TaskStatus::Stopping);
+        drop(second);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while q.active_count() != 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let tasks = load(&q.path);
+        assert_eq!(tasks[0].status, TaskStatus::Done);
+        assert_eq!(tasks[1].status, TaskStatus::Stopped);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

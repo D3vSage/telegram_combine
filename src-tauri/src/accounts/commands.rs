@@ -1,4 +1,6 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+
+mod roles;
 use std::path::PathBuf;
 
 use super::import::{self, ImportFormat};
@@ -744,78 +746,80 @@ pub async fn get_proxies() -> Vec<crate::proxy::ProxyConfig> {
 
 #[tauri::command]
 pub async fn add_proxy(proxy_str: String) -> Result<String, String> {
-    dbg_log!("add_proxy input='{}'", proxy_str);
+    dbg_log!("add_proxy");
     let config = crate::proxy::ProxyConfig::from_string(&proxy_str)?;
-    let mut list = ProxyList::load();
-    // check duplicate
-    let is_dupe = list.proxies.iter().any(|p| {
-        p.host == config.host
-            && p.port == config.port
-            && p.username == config.username
-            && p.password == config.password
-    });
-    if is_dupe {
-        return Err(t("acc_proxy_exists"));
-    }
-    let repr = config.to_string_repr();
-    list.proxies.push(config);
-    list.save()?;
-    Ok(repr)
+    ProxyList::edit(|list| {
+        // check duplicate
+        let is_dupe = list.proxies.iter().any(|p| {
+            p.host == config.host
+                && p.port == config.port
+                && p.username == config.username
+                && p.password == config.password
+        });
+        if is_dupe {
+            return Err(t("acc_proxy_exists"));
+        }
+        let repr = config.to_string_repr();
+        list.proxies.push(config);
+        Ok(repr)
+    })
 }
 
 #[tauri::command]
 pub async fn add_proxies_bulk(proxies_text: String) -> Result<(u32, u32), String> {
     dbg_log!("add_proxies_bulk {} lines", proxies_text.lines().count());
-    let mut list = ProxyList::load();
-    let mut count = 0u32;
-    let mut dupes = 0u32;
-    for line in proxies_text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        match crate::proxy::ProxyConfig::from_string(line) {
-            Ok(config) => {
-                let is_dupe = list.proxies.iter().any(|p| {
-                    p.host == config.host
-                        && p.port == config.port
-                        && p.username == config.username
-                        && p.password == config.password
-                });
-                if is_dupe {
-                    dupes += 1;
-                    continue;
+    ProxyList::edit(|list| {
+        let mut count = 0u32;
+        let mut dupes = 0u32;
+        for line in proxies_text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match crate::proxy::ProxyConfig::from_string(line) {
+                Ok(config) => {
+                    let is_dupe = list.proxies.iter().any(|p| {
+                        p.host == config.host
+                            && p.port == config.port
+                            && p.username == config.username
+                            && p.password == config.password
+                    });
+                    if is_dupe {
+                        dupes += 1;
+                        continue;
+                    }
+                    list.proxies.push(config);
+                    count += 1;
                 }
-                list.proxies.push(config);
-                count += 1;
-            }
-            Err(e) => {
-                dbg_log!("add_proxies_bulk: FAILED '{}': {}", line, e);
+                Err(_) => {
+                    dbg_log!("add_proxies_bulk: invalid entry");
+                }
             }
         }
-    }
-    list.save()?;
-    Ok((count, dupes))
+        Ok((count, dupes))
+    })
 }
 
 #[tauri::command]
 pub async fn remove_proxy(index: usize) -> Result<(), String> {
-    let mut list = ProxyList::load();
-    if index >= list.proxies.len() {
-        return Err("index out of bounds".into());
-    }
-    let removed = list.proxies.remove(index);
-    list.save()?;
+    let removed = ProxyList::edit(|list| {
+        if index >= list.proxies.len() {
+            return Err("index out of bounds".into());
+        }
+        let removed = list.proxies.remove(index);
+        Ok(removed)
+    })?;
     detach_proxy_from_accounts(&removed.to_string_repr());
     Ok(())
 }
 
 #[tauri::command]
 pub async fn clear_proxies() -> Result<(), String> {
-    let mut list = ProxyList::load();
-    let reprs: Vec<String> = list.proxies.iter().map(|p| p.to_string_repr()).collect();
-    list.proxies.clear();
-    list.save()?;
+    let reprs = ProxyList::edit(|list| {
+        let reprs: Vec<String> = list.proxies.iter().map(|p| p.to_string_repr()).collect();
+        list.proxies.clear();
+        Ok(reprs)
+    })?;
     for repr in &reprs {
         detach_proxy_from_accounts(repr);
     }
@@ -849,17 +853,18 @@ pub async fn validate_proxies(ids: Vec<String>, threads: Option<usize>) -> Vec<(
 // remove multiple proxies by id
 #[tauri::command]
 pub async fn remove_proxies(ids: Vec<String>) -> Result<u32, String> {
-    let mut list = ProxyList::load();
-    let before = list.proxies.len();
-    let removed_reprs: Vec<String> = list
-        .proxies
-        .iter()
-        .filter(|p| ids.contains(&p.id))
-        .map(|p| p.to_string_repr())
-        .collect();
-    list.proxies.retain(|p| !ids.contains(&p.id));
-    let removed = (before - list.proxies.len()) as u32;
-    list.save()?;
+    let (removed, removed_reprs) = ProxyList::edit(|list| {
+        let before = list.proxies.len();
+        let removed_reprs: Vec<String> = list
+            .proxies
+            .iter()
+            .filter(|p| ids.contains(&p.id))
+            .map(|p| p.to_string_repr())
+            .collect();
+        list.proxies.retain(|p| !ids.contains(&p.id));
+        let removed = (before - list.proxies.len()) as u32;
+        Ok((removed, removed_reprs))
+    })?;
     for repr in &removed_reprs {
         detach_proxy_from_accounts(repr);
     }
@@ -895,46 +900,13 @@ pub async fn import_proxies_from_txt(proxy_type: String) -> Result<(u32, u32), S
     let content = std::fs::read_to_string(&path)
         .map_err(|e| t_with("acc_read_file_error", &[("error", &e.to_string())]))?;
 
-    let mut list = ProxyList::load();
-    let mut count = 0u32;
-
     let ptype = match proxy_type.to_lowercase().as_str() {
         "socks4" => crate::proxy::ProxyType::Socks4,
         "socks5" => crate::proxy::ProxyType::Socks5,
         "https" => crate::proxy::ProxyType::Https,
         _ => crate::proxy::ProxyType::Socks5,
     };
-
-    // remove existing proxies of this type before re-importing
-    list.proxies.retain(|p| p.proxy_type != ptype);
-
-    let mut skipped_dupes = 0u32;
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        // parse line and override type
-        if let Ok(mut config) = crate::proxy::ProxyConfig::from_string(line) {
-            config.proxy_type = ptype.clone();
-            // check for duplicate (same host:port:user:pass)
-            let is_dupe = list.proxies.iter().any(|p| {
-                p.host == config.host
-                    && p.port == config.port
-                    && p.username == config.username
-                    && p.password == config.password
-            });
-            if is_dupe {
-                skipped_dupes += 1;
-                continue;
-            }
-            list.proxies.push(config);
-            count += 1;
-        }
-    }
-
-    list.save()?;
+    let (count, skipped_dupes) = ProxyList::edit(|list| list.replace_type(ptype, &content))?;
     dbg_log!(
         "import_proxies_from_txt: imported {} proxies, skipped {} dupes from {:?}",
         count,
@@ -954,7 +926,7 @@ fn scan_accounts(storage: &AccountStorage) -> Vec<StoredAccount> {
         Err(_) => return accounts,
     };
 
-    let roles = load_roles();
+    let roles = roles::read().assignments;
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -1055,15 +1027,8 @@ fn scan_accounts(storage: &AccountStorage) -> Vec<StoredAccount> {
     }
 
     // persist auto-created roles
-    if !auto_roles.is_empty() {
-        let mut data = load_roles_data();
-        for (acc_id, role_name) in &auto_roles {
-            if !data.roles.contains(role_name) {
-                data.roles.push(role_name.clone());
-            }
-            data.assignments.insert(acc_id.clone(), role_name.clone());
-        }
-        save_roles_data(&data);
+    if !auto_roles.is_empty() && roles::merge_imported(auto_roles).is_err() {
+        crate::persistence::warn("roles");
     }
 
     // also scan tdatas dir for unconverted accounts
@@ -1193,76 +1158,43 @@ fn chrono_now_iso() -> String {
     now.to_string()
 }
 
-// roles stored in a separate json file
-fn roles_path() -> PathBuf {
-    crate::profile::root().join("roles.json")
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct RolesData {
-    roles: Vec<String>,
-    assignments: std::collections::HashMap<String, String>,
-}
-
-fn load_roles_data() -> RolesData {
-    let path = roles_path();
-    if path.exists() {
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        serde_json::from_str(&content).unwrap_or_default()
-    } else {
-        RolesData::default()
-    }
-}
-
-fn save_roles_data(data: &RolesData) {
-    if crate::persistence::replace(&roles_path(), |file| {
-        serde_json::to_writer_pretty(file, data)?;
-        Ok(())
-    })
-    .is_err()
-    {
-        crate::persistence::warn("write");
-    }
-}
-
-fn load_roles() -> std::collections::HashMap<String, String> {
-    load_roles_data().assignments
-}
-
 #[tauri::command]
 pub async fn get_roles() -> Vec<String> {
-    load_roles_data().roles
+    roles::read().roles
 }
 
 #[tauri::command]
-pub async fn add_role(name: String) {
-    let mut data = load_roles_data();
-    if !data.roles.contains(&name) {
-        data.roles.push(name);
-        save_roles_data(&data);
-    }
-}
-
-#[tauri::command]
-pub async fn delete_role(name: String) {
-    let mut data = load_roles_data();
-    data.roles.retain(|r| r != &name);
-    data.assignments.retain(|_, v| v != &name);
-    save_roles_data(&data);
-}
-
-#[tauri::command]
-pub async fn assign_role(ids: Vec<String>, role: String) {
-    let mut data = load_roles_data();
-    for id in ids {
-        if role.is_empty() {
-            data.assignments.remove(&id);
-        } else {
-            data.assignments.insert(id, role.clone());
+pub async fn add_role(name: String) -> Result<(), String> {
+    roles::change(|data| {
+        if !data.roles.contains(&name) {
+            data.roles.push(name);
         }
-    }
-    save_roles_data(&data);
+    })
+}
+
+#[tauri::command]
+pub async fn delete_role(name: String) -> Result<(), String> {
+    roles::change(|data| {
+        data.roles.retain(|r| r != &name);
+        data.assignments.retain(|_, v| v != &name);
+    })?;
     invalidate_accounts_cache();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn assign_role(ids: Vec<String>, role: String) -> Result<(), String> {
+    roles::change(|data| {
+        for id in ids {
+            if role.is_empty() {
+                data.assignments.remove(&id);
+            } else {
+                data.assignments.insert(id, role.clone());
+            }
+        }
+    })?;
+    invalidate_accounts_cache();
+    Ok(())
 }
 
 // distribute proxies across accounts
@@ -1590,5 +1522,16 @@ mod import_tests {
         assert!(!storage.session_path("copy").exists());
         assert!(!storage.json_path("copy").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn roles_keep_existing_json_shape_and_errors_hide_input() {
+        let fixture = serde_json::json!({"roles":["team"],"assignments":{"item":"team"}});
+        let data: roles::RolesData = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(serde_json::to_value(data).unwrap(), fixture);
+        for code in ["local_passcode", "invalid_json", "invalid_archive", "duplicate"] {
+            assert_eq!(import_error(code), code);
+        }
+        assert_eq!(import_error("unexpected private input"), "import_failed");
     }
 }
