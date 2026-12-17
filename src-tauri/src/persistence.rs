@@ -22,26 +22,43 @@ pub fn storage_warnings() -> Vec<String> {
 fn sibling(path: &Path, ext: &str) -> PathBuf {
     path.with_extension(ext)
 }
-pub fn replace(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+mod atomic;
+pub use atomic::replace;
+
+/// For files without a backup policy, only a missing file is an empty collection.
+/// Parsing failures must not silently turn the next edit into a full replacement.
+pub fn read_collection<T: DeserializeOwned + Default>(path: &Path, kind: &str) -> io::Result<T> {
+    match read_valid(path) {
+        Ok((_, value)) => Ok(value),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => {
+            warn(kind);
+            Err(error)
+        }
     }
-    let tmp = sibling(path, &format!("{}.tmp", uuid::Uuid::new_v4()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp)?;
-    let result = write(&mut file).and_then(|_| file.sync_all());
-    drop(file);
-    let result = result.and_then(|_| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
+}
+
+/// Caller holds its collection lock across the entire read/modify/write operation.
+/// A failed edit leaves both the previous file and any caller-side cache intact.
+pub fn update_collection<T, R>(
+    path: &Path,
+    kind: &str,
+    edit: impl FnOnce(&mut T) -> Result<R, String>,
+) -> Result<(T, R), String>
+where
+    T: Default + DeserializeOwned + Serialize,
+{
+    let mut value = read_collection::<T>(path, kind).map_err(|_| kind.to_owned())?;
+    let result = edit(&mut value)?;
+    replace(path, |out| {
+        serde_json::to_writer_pretty(out, &value)?;
+        Ok(())
+    })
+    .map_err(|_| {
+        warn("write");
+        "write".to_owned()
+    })?;
+    Ok((value, result))
 }
 
 fn read_valid<T: DeserializeOwned>(path: &Path) -> io::Result<(Vec<u8>, T)> {
@@ -146,6 +163,27 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert_eq!(load::<Vec<u8>>(&path, "test").unwrap(), vec![7]);
         assert!(path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_collection_edits_keep_the_original_bytes() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("collection.json");
+        let (values, _) = update_collection(&path, "test", |v: &mut Vec<u8>| {
+            v.push(1);
+            Ok(())
+        }).unwrap();
+        assert_eq!(values, vec![1]);
+        let before = fs::read(&path).unwrap();
+        assert!(update_collection(&path, "test", |v: &mut Vec<u8>| {
+            v.clear();
+            Err::<(), _>("cancel".into())
+        }).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::write(&path, b"[").unwrap();
+        assert!(update_collection(&path, "test", |_: &mut Vec<u8>| Ok(())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"[");
         fs::remove_dir_all(dir).unwrap();
     }
 }
