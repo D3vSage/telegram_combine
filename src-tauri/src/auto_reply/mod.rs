@@ -143,6 +143,7 @@ fn init_output_db(path: &str) -> Result<rusqlite::Connection, String> {
 
 #[tauri::command]
 pub async fn auto_reply_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: AutoReplyConfig,
     threads: Option<usize>,
@@ -158,7 +159,9 @@ pub async fn auto_reply_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "auto_reply".to_string(),
             t_with("auto_reply_task_name", &[("count", &ids.len().to_string())]),

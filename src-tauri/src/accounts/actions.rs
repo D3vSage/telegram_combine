@@ -86,6 +86,7 @@ pub struct ActionConfig {
 
 #[tauri::command]
 pub async fn account_actions_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: ActionConfig,
     threads: Option<usize>,
@@ -97,7 +98,9 @@ pub async fn account_actions_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "account_actions".to_string(),
             t_with(

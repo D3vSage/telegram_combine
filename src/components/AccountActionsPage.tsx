@@ -1,3 +1,5 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -264,7 +266,7 @@ export function AccountActionsPage() {
     setStats({ done: 0, errors: 0, inProgress: ids.length });
     setRunning(true);
     try {
-      const tid = await invoke<string>("account_actions_start", {
+      const tid = await launch("account_actions_start", {
         ids,
         config: { ...config, maxFloodWait: Number(config.maxFloodWait) || 0 },
         threads,
@@ -293,6 +295,7 @@ export function AccountActionsPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="AccountActions" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       <p className="text-sm text-muted-foreground">{t("descriptions.accountActions")}</p>
       {/* scrollable actions list */}
       <div className="rounded-xl border border-border bg-card overflow-hidden">

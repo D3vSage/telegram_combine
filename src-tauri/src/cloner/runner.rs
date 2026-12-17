@@ -26,6 +26,7 @@ const PAGE_SIZE: i32 = 100;
 
 #[tauri::command]
 pub async fn cloner_start(
+    project: Option<String>,
     account_id: String,
     config: ClonerConfigPayload,
     max_flood_wait: Option<u64>,
@@ -40,7 +41,9 @@ pub async fn cloner_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            std::slice::from_ref(&account_id),
+            project,
             task_id.clone(),
             "cloner".to_string(),
             t_with("cloner_task_name", &[("id", &account_id)]),

@@ -370,6 +370,7 @@ pub async fn validate_proxy(proxy: &ProxyConfig) -> bool {
 }
 
 pub async fn validate_proxies_batch(
+    monitor: Option<(crate::queue::TaskQueue, String)>,
     list: &mut ProxyList,
     ids: &[String],
     concurrency: usize,
@@ -421,8 +422,14 @@ pub async fn validate_proxies_batch(
         let shared = shared_list.clone();
         let selected = selected.clone();
         let ts = now_clone.clone();
+        let progress = monitor.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit.acquire().await.unwrap();
+            if let Some((q, key)) = &progress {
+                if !q.checkpoint(key).await {
+                    return None;
+                }
+            }
             if !running.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
             }
@@ -450,6 +457,9 @@ pub async fn validate_proxies_batch(
                 }
             }
 
+            if let Some((q, key)) = &progress {
+                q.record_check(key, id.clone(), (!valid).then(|| "unreachable".into()))
+            }
             Some((id, valid))
         }));
     }
@@ -732,6 +742,7 @@ async fn https_connect(
 
 #[tauri::command]
 pub async fn enqueue_validate_proxies(
+    project: Option<String>,
     ids: Vec<String>,
     threads: Option<usize>,
     queue: tauri::State<'_, crate::queue::TaskQueue>,
@@ -739,26 +750,57 @@ pub async fn enqueue_validate_proxies(
     let task_id = uuid::Uuid::new_v4().to_string();
     let tid = task_id.clone();
     let concurrency = threads.unwrap_or(10).clamp(1, 1000);
-    let count = if ids.is_empty() {
-        ProxyList::load().proxies.len()
+    let ids: Vec<_> = if ids.is_empty() {
+        ProxyList::load()
+            .proxies
+            .into_iter()
+            .map(|p| p.id)
+            .collect()
     } else {
-        ids.len()
+        ids
     };
-
+    let count = ids.len();
+    if count == 0 {
+        return Err("No proxies".into());
+    }
+    let monitor = queue.inner().clone();
+    let run = crate::queue::Run {
+        project: project.unwrap_or_default(),
+        total: count,
+        checks: Some(crate::queue::Checks {
+            ids: ids.clone(),
+            threads: concurrency,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
     queue.enqueue(
+        run,
         task_id.clone(),
         "proxy_validate".to_string(),
         crate::i18n::t_with("proxy_validate_task", &[("count", &count.to_string())]),
         move |running| {
             Box::pin(async move {
                 let mut list = ProxyList::load();
-                let target_ids: Vec<String> = if ids.is_empty() {
-                    list.proxies.iter().map(|p| p.id.clone()).collect()
-                } else {
-                    ids
-                };
-                let results =
-                    validate_proxies_batch(&mut list, &target_ids, concurrency, running).await;
+                let target_ids = ids;
+                let results = validate_proxies_batch(
+                    Some((monitor.clone(), task_id.clone())),
+                    &mut list,
+                    &target_ids,
+                    concurrency,
+                    running,
+                )
+                .await;
+                if results.is_empty() {
+                    monitor.update(&task_id, |r| {
+                        if let Some(c) = &mut r.checks {
+                            c.completed.clear();
+                            c.failures.clear();
+                        }
+                        r.processed = 0;
+                        r.errors = 0;
+                    });
+                }
                 crate::queue::TaskStatus::totals(
                     results.len() as u32,
                     target_ids.len().saturating_sub(results.len()) as u32,

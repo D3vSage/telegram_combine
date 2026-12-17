@@ -1,3 +1,5 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -134,7 +136,7 @@ export function InterceptorPage() {
     setStats({ intercepted: 0, forwarded: 0, errors: 0 });
     setRunning(true);
     try {
-      const tid = await invoke<string>("interceptor_start", {
+      const tid = await launch("interceptor_start", {
         ids,
         config: {
           keywords: config.keywords.split("\n").map((l) => l.trim()).filter((l) => l.length > 0),
@@ -165,6 +167,7 @@ export function InterceptorPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="Interceptor" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       <p className="text-sm text-muted-foreground">{t("descriptions.interceptor")}</p>
       <div className="rounded-xl border border-border bg-card overflow-hidden">
         <div className="p-6 space-y-5">

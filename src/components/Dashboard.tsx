@@ -1,3 +1,4 @@
+import { Center } from "./operations/Center";
 import { recentTasks, isActive, statusColor, statusLabel, type TaskInfo } from "@/lib/taskState";
 import { storageMessage } from "@/lib/storageErrors";
 import { toast } from "sonner";
@@ -334,6 +335,7 @@ export function Dashboard() {
             {active === "settings" ? settingsLabel : navItems.find((n) => n.key === active)?.label}
           </h1>
           <div className="flex items-center gap-3">
+            <Center inspect={() => navigate("link-checker")} />
             <LanguageToggle />
             <button
               onClick={() => navigate("settings")}

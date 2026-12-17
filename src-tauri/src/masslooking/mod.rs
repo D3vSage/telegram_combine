@@ -44,6 +44,7 @@ pub struct MasslookingConfig {
 
 #[tauri::command]
 pub async fn masslooking_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: MasslookingConfig,
     threads: Option<usize>,
@@ -58,7 +59,9 @@ pub async fn masslooking_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "masslooking".to_string(),
             t_with(

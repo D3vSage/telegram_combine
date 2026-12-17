@@ -51,6 +51,7 @@ pub struct FirstCommentConfig {
 
 #[tauri::command]
 pub async fn first_comment_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: FirstCommentConfig,
     threads: Option<usize>,
@@ -66,7 +67,9 @@ pub async fn first_comment_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "first_comment".to_string(),
             t_with(

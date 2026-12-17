@@ -369,6 +369,7 @@ impl Context {
 
 #[tauri::command]
 pub async fn registrar_start(
+    project: Option<String>,
     config: RegistrarTaskConfig,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
@@ -464,7 +465,9 @@ pub async fn registrar_start(
     let task_id = uuid::Uuid::new_v4().to_string();
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &[],
+            project,
             task_id.clone(),
             "registrar".into(),
             "Account registration".into(),

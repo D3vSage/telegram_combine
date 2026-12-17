@@ -29,6 +29,7 @@ mod masslooking;
 mod mtproto;
 mod parser;
 mod proxy;
+mod operations;
 mod queue;
 mod randomizer;
 mod registrar;
@@ -338,8 +339,28 @@ fn get_quick_actions() -> Vec<QuickAction> {
 }
 
 #[tauri::command]
-async fn get_task_queue(queue: tauri::State<'_, TaskQueue>) -> Result<Vec<queue::TaskInfo>, String> {
-    Ok(queue.get_tasks().await)
+async fn get_task_queue(
+    queue: tauri::State<'_, TaskQueue>,
+) -> Result<Vec<queue::TaskInfo>, String> {
+    let mut tasks = queue.get_tasks().await;
+    for task in &mut tasks {
+        task.run.checks = None;
+        task.run.accounts.clear()
+    }
+    Ok(tasks)
+}
+
+#[tauri::command]
+async fn task_details(
+    queue: tauri::State<'_, TaskQueue>,
+    account: Option<String>,
+) -> Result<Vec<queue::TaskInfo>, String> {
+    Ok(queue
+        .get_tasks()
+        .await
+        .into_iter()
+        .filter(|t| account.as_ref().is_none_or(|a| t.run.accounts.contains(a)))
+        .collect())
 }
 
 #[tauri::command]
@@ -400,6 +421,7 @@ fn main() {
             accounts::commands::open_file_in_editor,
             accounts::commands::launch_telegram,
             get_task_queue,
+            task_details,
             get_queue_stats,
             get_active_task_count,
             get_validating_ids,
@@ -533,6 +555,17 @@ fn main() {
             mailing::mailing_start,
             mailing::mailing_stop,
             queue::stop_task,
+            queue::adjust_task,
+            operations::statistics,
+            operations::export::export_report,
+            operations::backup::backups,
+            operations::backup::create_backup,
+            operations::backup::read_backup,
+            operations::channels,
+            operations::annotate_channel,
+            operations::preflight,
+            operations::notify::configure_bot,
+            operations::notify::bot_state,
         ])
         .setup(|app| {
             let _ = APP_HANDLE.set(app.handle().clone());

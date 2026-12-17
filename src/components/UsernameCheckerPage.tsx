@@ -1,6 +1,7 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Play, Square, FolderOpen } from "lucide-react";
 import { AccountPickerModal } from "@/components/AccountPickerModal";
@@ -14,9 +15,11 @@ interface Config {
 
 const IS_DEV = !("__TAURI_INTERNALS__" in window);
 
+const defaultConfig: Config = { inputPath: "", outputPath: "", autoClaim: false };
+
 export function UsernameCheckerPage() {
   const t = useT();
-  const [config, setConfig] = useState<Config>({ inputPath: "", outputPath: "", autoClaim: false });
+  const [config, setConfig] = useState<Config>(defaultConfig);
   const [running, setRunning] = useState(false);
   const { handleStop, setTaskId } = useTaskStop(running, setRunning);
   const [logs, setLogs] = useState<string[]>([]);
@@ -90,7 +93,7 @@ export function UsernameCheckerPage() {
     setStats({ free: 0, taken: 0, fragment: 0 });
     setRunning(true);
     try {
-      const tid = await invoke<string>("username_checker_start", {
+      const tid = await launch("username_checker_start", {
         ids,
         config: {
           input_path: config.inputPath.trim(),
@@ -108,6 +111,7 @@ export function UsernameCheckerPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="UsernameChecker" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       <p className="text-sm text-muted-foreground">{t("descriptions.usernameChecker")}</p>
       <div className="rounded-xl border border-border bg-card overflow-hidden">
         <div className="p-6 space-y-5">

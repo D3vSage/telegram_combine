@@ -1,6 +1,7 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Play, Square, FolderOpen } from "lucide-react";
 import { AccountPickerModal } from "@/components/AccountPickerModal";
@@ -179,7 +180,7 @@ export function CreateChannelsPage() {
     if (ids.length === 0) return;
     setLogs([]); setStats({ done: 0, errors: 0 }); setRunning(true);
     try {
-      const tid = await invoke<string>("create_channels_start", {
+      const tid = await launch("create_channels_start", {
         ids,
         config: {
           channel_type: config.channelType,
@@ -225,6 +226,7 @@ export function CreateChannelsPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="CreateChannels" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       <p className="text-sm text-muted-foreground">{t("descriptions.createChannels")}</p>
       <div className="rounded-xl border border-border bg-card overflow-hidden">
         <div className="p-6 space-y-5">

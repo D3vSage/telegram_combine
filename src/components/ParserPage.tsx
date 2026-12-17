@@ -1,6 +1,7 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef, lazy, Suspense } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Play, Square } from "lucide-react";
 import { AccountPickerModal } from "@/components/AccountPickerModal";
@@ -185,7 +186,7 @@ export function ParserPage() {
     setStats({ collected: 0, errors: 0, groupsDone: 0, groupsTotal: 0 });
     setRunning(true);
     try {
-      const tid = await invoke<string>("parser_start", {
+      const tid = await launch("parser_start", {
         ids,
         config: serializeConfig(config),
         threads: config.threads,
@@ -209,6 +210,7 @@ export function ParserPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="Parser" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       <p className="text-sm text-muted-foreground">{t("descriptions.parser")}</p>
       {/* mode tabs */}
       <div className="flex gap-2 flex-wrap">

@@ -1,3 +1,5 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -177,7 +179,7 @@ export function InviterPage() {
     if (ids.length === 0) return;
     setLogs([]); setStats({ invited: 0, errors: 0 }); setRunning(true); setError(null);
     try {
-      const tid = await invoke<string>("inviter_start", {
+      const tid = await launch("inviter_start", {
         ids,
         config: {
           mode: config.mode,
@@ -221,6 +223,7 @@ export function InviterPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="Inviter" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       <p className="text-sm text-muted-foreground">{t("descriptions.inviter")}</p>
       <div className="rounded-xl border border-border bg-card overflow-hidden">
         <div className="p-6 space-y-5">

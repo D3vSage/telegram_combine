@@ -141,6 +141,7 @@ const NEGATIVE_EMOJIS: &[&str] = &[
 
 #[tauri::command]
 pub async fn boost_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: BoostConfig,
     threads: Option<usize>,
@@ -155,7 +156,9 @@ pub async fn boost_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "boost".to_string(),
             t_with("boost_task_name", &[("count", &ids.len().to_string())]),

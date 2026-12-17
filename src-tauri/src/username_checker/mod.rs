@@ -23,6 +23,7 @@ pub struct UsernameCheckerConfig {
 
 #[tauri::command]
 pub async fn username_checker_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: UsernameCheckerConfig,
     app: tauri::AppHandle,
@@ -31,7 +32,9 @@ pub async fn username_checker_start(
     let tid = task_id.clone();
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "username_checker".to_string(),
             t("uchecker_task_name"),

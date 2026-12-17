@@ -1,3 +1,6 @@
+import { matches } from "@/lib/workspace";
+import { useWorkspace } from "./operations/store";
+import { Scope } from "./operations/Projects";
 import { ResolveSelection, type ConflictReview } from "@/components/accounts/ResolveSelection";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -155,8 +158,11 @@ export function AccountPickerModal({ open, onClose, onSelect, title }: AccountPi
     setFilterIdMax("");
   };
 
+  const scope = useWorkspace();
+  useEffect(() => { setSelected(new Set()); setPage(0); }, [scope.accounts, scope.filter]);
   const filtered = useMemo(() => {
     return accounts.filter((a) => {
+      if (!matches(scope.accounts[a.id], scope.filter)) return false;
       if (roleFilter !== "all" && a.role !== roleFilter) return false;
       if (!matchGeo(a.geo, geoFilter)) return false;
       if (agingFilter !== "all" && !matchAging(a.aging, agingFilter)) return false;
@@ -203,7 +209,7 @@ export function AccountPickerModal({ open, onClose, onSelect, title }: AccountPi
       }
       return true;
     });
-  }, [accounts, roleFilter, geoFilter, agingFilter, search, filterPremium, filterTwoFa, filterStatus, filterHasUsername, filterIdMin, filterIdMax]);
+  }, [scope, accounts, roleFilter, geoFilter, agingFilter, search, filterPremium, filterTwoFa, filterStatus, filterHasUsername, filterIdMin, filterIdMax]);
 
   const [page, setPage] = useState(0);
   const pageSize = 50;
@@ -256,6 +262,7 @@ export function AccountPickerModal({ open, onClose, onSelect, title }: AccountPi
               />
             </div>
           </div>
+          <Scope />
           {/* Expanded filters panel */}
           {showFilters && (
             <div className="mt-2 flex flex-wrap items-center gap-2">

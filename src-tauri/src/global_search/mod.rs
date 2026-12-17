@@ -201,6 +201,7 @@ fn insert_user_result(
 
 #[tauri::command]
 pub async fn global_search_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: GlobalSearchConfig,
     app: tauri::AppHandle,
@@ -212,7 +213,9 @@ pub async fn global_search_start(
     let tid = task_id.clone();
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "global_search".to_string(),
             t("global_search_task_name"),
@@ -222,7 +225,7 @@ pub async fn global_search_start(
     let cfg = Arc::new(config);
     tokio::spawn(async move {
         let _registration = registration;
-        let result = run(ids, cfg.clone(), &app, token.clone()).await;
+        let result = run(&task_id, ids, cfg.clone(), &app, token.clone()).await;
         match &result {
             Ok(_) => {
                 emit(&app, t("done"));
@@ -246,6 +249,7 @@ pub async fn global_search_stop(task_id: String, app: tauri::AppHandle) -> Resul
 }
 
 async fn run(
+    task_id: &str,
     account_ids: Vec<String>,
     cfg: Arc<GlobalSearchConfig>,
     app: &tauri::AppHandle,
@@ -358,6 +362,18 @@ async fn run(
         Arc::new(TokioMutex::new(std::collections::HashSet::new()));
     let found_count = Arc::new(AtomicU32::new(0));
     let total_words = words.len();
+    let capacity = if cfg.kol_per_acc == 0 {
+        total_words
+    } else {
+        total_words.min(cfg.kol_per_acc as usize)
+    };
+    app.state::<TaskQueue>().update(task_id, |r| {
+        r.total = if cfg.distribution == "unic" {
+            total_words.min(capacity * concurrency)
+        } else {
+            capacity * concurrency
+        }
+    });
     let word_global_idx = Arc::new(AtomicUsize::new(0));
 
     let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
@@ -369,6 +385,8 @@ async fn run(
         }
         let sem = sem.clone();
         let token_clone = token.clone();
+        let task = task_id.to_owned();
+        let progress = app.state::<TaskQueue>().inner().clone();
         let app_clone = app.clone();
         let writer_clone = writer.clone();
         let found_set_clone = found_set.clone();
@@ -442,6 +460,9 @@ async fn run(
             );
 
             for (_word_id, word) in &my_words {
+                if !progress.checkpoint(&task).await {
+                    break;
+                }
                 if !token_clone.load(Ordering::Relaxed) {
                     break;
                 }
@@ -487,6 +508,8 @@ async fn run(
                     Ok(Vec::new())
                 };
 
+                let mut failed = entries.is_err() || global_entries.is_err();
+                let mut channels = Vec::new();
                 // Merge results
                 let mut all_results: Vec<SearchResult> = Vec::new();
                 if let Ok(found) = entries {
@@ -512,8 +535,18 @@ async fn run(
                             entry.username.clone()
                         };
                         let mut w = writer_clone.lock().await;
-                        writeln!(w, "{}", line).ok();
-                        w.flush().ok();
+                        if writeln!(w, "{}", line).and_then(|_| w.flush()).is_err() {
+                            failed = true;
+                        }
+                        if !entry.is_user {
+                            channels.push(crate::operations::PublicChannel::new(
+                                entry.id,
+                                &entry.username,
+                                &entry.title,
+                                entry.participants_count as i64,
+                                entry.is_channel,
+                            ));
+                        }
 
                         // Save to results DB
                         if let Some(ref db_arc) = results_db_clone {
@@ -563,6 +596,13 @@ async fn run(
                 );
 
                 // Delay with online emulation
+                if !channels.is_empty() && progress.catalog(&task, channels).await.is_err() {
+                    failed = true
+                }
+                progress.update(&task, |r| {
+                    r.processed += 1;
+                    r.errors += usize::from(failed)
+                });
                 let delay = random_delay(cfg_clone.delay_min, cfg_clone.delay_max);
                 if delay > 0 {
                     delay_online(&mut client, delay as u64, &token_clone).await;
@@ -570,8 +610,14 @@ async fn run(
             }
         }));
     }
+    let mut worker_failed = false;
     for h in handles {
-        let _ = h.await;
+        if h.await.is_err() {
+            worker_failed = true
+        }
+    }
+    if worker_failed {
+        return Err("Worker failed".into());
     }
 
     let total_found = found_count.load(Ordering::Relaxed);

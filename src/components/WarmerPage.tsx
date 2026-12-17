@@ -1,6 +1,7 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Play, Square } from "lucide-react";
 import { AccountPickerModal } from "@/components/AccountPickerModal";
@@ -123,7 +124,7 @@ export function WarmerPage() {
     setStats({ actions: 0, errors: 0 });
     setRunning(true);
     try {
-      const tid = await invoke<string>("warmer_start", {
+      const tid = await launch("warmer_start", {
         ids,
         config: serializeConfig(config),
       });
@@ -137,6 +138,7 @@ export function WarmerPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="Warmer" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       <p className="text-sm text-muted-foreground">{t("descriptions.warmer")}</p>
       {/* config panel */}
       <div className="rounded-xl border border-border bg-card overflow-hidden">

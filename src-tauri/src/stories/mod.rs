@@ -170,6 +170,7 @@ fn build_mention_entities(caption: &str, tags: &[String]) -> Vec<Vec<u8>> {
 
 #[tauri::command]
 pub async fn stories_start(
+    project: Option<String>,
     ids: Vec<String>,
     config: StoriesConfig,
     threads: Option<usize>,
@@ -222,7 +223,9 @@ pub async fn stories_start(
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
     let registration = queue
-        .register_task(
+        .register_for(
+            &ids,
+            project,
             task_id.clone(),
             "stories".to_string(),
             t_with("stories_task_name", &[("count", &ids.len().to_string())]),

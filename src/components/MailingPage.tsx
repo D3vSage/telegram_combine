@@ -1,6 +1,7 @@
+import { Presets } from "@/components/operations/Presets";
+import { launch } from "@/components/operations/launch";
 import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Play, Square, FolderOpen, FileText, Image as ImageIcon } from "lucide-react";
 import { AccountPickerModal } from "@/components/AccountPickerModal";
@@ -184,7 +185,7 @@ export function MailingPage() {
     if (ids.length === 0) return;
     setLogs([]); setStats({ sent: 0, errors: 0 }); setRunning(true); setError(null);
     try {
-      const tid = await invoke<string>("mailing_start", {
+      const tid = await launch("mailing_start", {
         ids, config: {
           mode: config.mode, message_type: config.messageType,
           message_text: config.messageText.trim(), text_modify: config.textModify,
@@ -218,6 +219,7 @@ export function MailingPage() {
 
   return (
     <div className="space-y-6">
+      <Presets module="Mailing" disabled={running} value={config} defaults={defaultConfig} apply={setConfig} />
       <p className="text-sm text-muted-foreground">{t("descriptions.mailing")}</p>
       <div className="rounded-xl border border-border bg-card overflow-hidden">
         <div className="p-6 space-y-5">

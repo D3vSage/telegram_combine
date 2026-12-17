@@ -49,6 +49,7 @@ async function checkProxyScope(Page) {
     switch (name) {
       case "get_settings": return {};
       case "get_proxies": return rows;
+      case "preflight": return { issues: [], busy: 0, missing: 0, lines: 0, duplicates: 0 };
       case "set_locale": return;
       case "enqueue_validate_proxies": started = args.ids; return "test";
       case "get_task_queue": return [{ id: "other", status: "Running" }, { id: "test", status }];
@@ -61,6 +62,9 @@ async function checkProxyScope(Page) {
   container.querySelector("tbody input").click();
   await waitFor(() => button(en.proxy.validateSelected), "select");
   button(en.proxy.validateSelected).click();
+  await waitFor(() => document.querySelector("dialog[open]"), "preflight");
+  check(started.length === 0, "started before review");
+  document.querySelector("dialog[open] button:last-child").click();
   await waitFor(() => started.length && button(en.proxy.checking), "start");
   check(started.join() === "selected", "wrong task scope");
   status = "Done";

@@ -1,3 +1,4 @@
+import "./workspace.test.ts";
 import { subscriptions } from "./subscriptions.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
