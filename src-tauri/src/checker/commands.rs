@@ -16,23 +16,36 @@ use crate::queue::TaskQueue;
 
 #[derive(Default)]
 pub struct Preparation {
-    cancel: Mutex<Option<Arc<AtomicBool>>>,
+    cancel: Mutex<Option<(Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
+    releasing: AtomicBool,
     results: Mutex<Option<Arc<scan::Workspace>>>,
+}
+
+impl Preparation {
+    pub fn busy(&self) -> bool {
+        self.releasing.load(Ordering::Acquire)
+            || self.cancel.lock().unwrap().is_some()
+            || self.results.lock().unwrap().is_some()
+    }
 }
 
 #[tauri::command]
 pub fn checker_cancel_prepare(state: tauri::State<'_, Preparation>) {
-    if let Some(flag) = state.cancel.lock().unwrap().as_ref() {
+    if let Some((flag, wake)) = state.cancel.lock().unwrap().as_ref() {
+        wake.notify_one();
         flag.store(true, Ordering::Release)
     }
 }
 
 #[tauri::command]
 pub async fn checker_release(state: tauri::State<'_, Preparation>) -> Result<(), String> {
+    if state.releasing.swap(true, Ordering::AcqRel) {
+        return Err("Cleanup in progress".into());
+    }
     let workspace = state.results.lock().unwrap().take();
-    tokio::task::spawn_blocking(move || drop(workspace))
-        .await
-        .map_err(|e| e.to_string())
+    let result = tokio::task::spawn_blocking(move || drop(workspace)).await;
+    state.releasing.store(false, Ordering::Release);
+    result.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -43,12 +56,16 @@ pub async fn checker_start(
     state: tauri::State<'_, Preparation>,
 ) -> Result<usize, String> {
     let flag = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(tokio::sync::Notify::new());
     {
         let mut token = state.cancel.lock().unwrap();
-        if token.is_some() || state.results.lock().unwrap().is_some() {
+        if state.releasing.load(Ordering::Acquire)
+            || token.is_some()
+            || state.results.lock().unwrap().is_some()
+        {
             return Err("Close existing results first".into());
         }
-        *token = Some(flag.clone());
+        *token = Some((flag.clone(), wake.clone()));
     }
     let app = app_handle.clone();
     let cancel = flag.clone();
@@ -60,33 +77,50 @@ pub async fn checker_start(
         Ok((workspace, paths))
     })
     .await;
-    let (workspace, paths) = {
-        let mut token = state.cancel.lock().unwrap();
-        token.take();
-        let (workspace, paths) = prepared
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        if flag.load(Ordering::Acquire) {
-            return Err("Cancelled".into());
+    let (workspace, paths) = match prepared
+        .map_err(|e| e.to_string())
+        .and_then(|v| v.map_err(|e| e.to_string()))
+    {
+        Ok(pair) => pair,
+        Err(error) => {
+            state.cancel.lock().unwrap().take();
+            return Err(error);
         }
-        let workspace = Arc::new(workspace);
-        *state.results.lock().unwrap() = Some(workspace.clone());
-        (workspace, paths)
     };
     let total = paths.len();
-    let _ = app_handle.emit("checker-prepared", total);
     let queue: tauri::State<'_, TaskQueue> = app_handle.state();
+    let id = uuid::Uuid::new_v4().to_string();
+    let registration = tokio::select! {
+        biased;
+        _=wake.notified()=>{
+            queue.stop_task(&id).await;
+            Err("Cancelled".to_owned())
+        }
+        result=queue.register_task(id.clone(),"checker".into(),t_with("checker_task_name",&[("count",&total.to_string())]))=>result
+    };
+    let workspace = Arc::new(workspace);
+    {
+        let mut current = state.cancel.lock().unwrap();
+        current.take();
+        if registration.is_ok() && !flag.load(Ordering::Acquire) {
+            *state.results.lock().unwrap() = Some(workspace.clone());
+        }
+    }
+    let registration = registration?;
+    if flag.load(Ordering::Acquire) {
+        queue.stop_task(&id).await;
+        return Err("Cancelled".into());
+    }
+    let _ = app_handle.emit("checker-prepared", total);
     let app = app_handle.clone();
-    queue.enqueue(
-        uuid::Uuid::new_v4().to_string(),
-        "checker".into(),
-        t_with("checker_task_name", &[("count", &total.to_string())]),
-        move || async move {
-            let _owner = workspace;
-            runner::run_checker(paths, options, app).await;
-            Ok(())
-        },
-    );
+    tokio::spawn(async move {
+        let status =
+            runner::run_checker(paths, options, app.clone(), registration.token.clone()).await;
+        drop(workspace);
+        let queue: tauri::State<'_, TaskQueue> = app.state();
+        queue.finish_status(&id, status).await;
+        drop(registration);
+    });
     Ok(total)
 }
 

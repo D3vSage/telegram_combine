@@ -1,11 +1,15 @@
 pub mod validate;
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use tokio::sync::{Mutex, Semaphore};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskInfo {
@@ -14,240 +18,355 @@ pub struct TaskInfo {
     pub description: String,
     pub status: TaskStatus,
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Copy)]
 pub enum TaskStatus {
     Queued,
     Running,
+    Stopping,
+    Finished,
     Done,
+    Partial,
     Failed,
     Stopped,
 }
-
+impl TaskStatus {
+    fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Queued | Self::Stopping)
+    }
+    pub fn totals(ok: u32, errors: u32) -> Self {
+        if ok == 0 {
+            Self::Failed
+        } else if errors == 0 {
+            Self::Done
+        } else {
+            Self::Partial
+        }
+    }
+}
 const MAX_HISTORY: usize = 50;
+struct Control {
+    token: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+}
+#[derive(Default)]
+struct State {
+    tasks: Vec<TaskInfo>,
+    active: HashMap<String, Control>,
+}
 
+#[derive(Clone)]
 pub struct TaskQueue {
     semaphore: Arc<Semaphore>,
-    tasks: Arc<Mutex<Vec<TaskInfo>>>,
-    cancellation: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    state: Arc<Mutex<State>>,
+    writer: Arc<tokio::sync::Mutex<()>>,
+    writes: Arc<AtomicUsize>,
+    path: PathBuf,
+}
+
+pub struct Registration {
+    queue: TaskQueue,
+    id: String,
+    pub token: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+impl Registration {
+    async fn acquire(&mut self) -> bool {
+        let permit = tokio::select! {
+        biased;
+        _=self.wake.notified()=>return false,
+        permit=self.queue.semaphore.clone().acquire_owned()=>permit.expect("queue semaphore remains open")
+        };
+        let mut state = self.queue.state.lock().unwrap();
+        if !self.token.load(Ordering::Acquire) {
+            return false;
+        }
+        self.permit = Some(permit);
+        if let Some(t) = state.tasks.iter_mut().rev().find(|t| t.id == self.id) {
+            t.status = TaskStatus::Running
+        }
+        true
+    }
+}
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // Also release the slot and close history on early return, panic or aborted future.
+        self.queue
+            .close(&self.id, Some(&self.token), TaskStatus::Failed);
+    }
 }
 
 impl TaskQueue {
     pub fn new(concurrency: usize) -> Self {
-        let history = load_task_history();
+        Self::at(
+            concurrency,
+            crate::profile::root().join("task_history.json"),
+        )
+    }
+    fn at(concurrency: usize, path: PathBuf) -> Self {
+        let tasks = load(&path);
         Self {
-            semaphore: Arc::new(Semaphore::new(concurrency)),
-            tasks: Arc::new(Mutex::new(history)),
-            cancellation: Arc::new(Mutex::new(HashMap::new())),
+            semaphore: Arc::new(Semaphore::new(concurrency.max(1))),
+            state: Arc::new(Mutex::new(State {
+                tasks,
+                ..Default::default()
+            })),
+            writer: Default::default(),
+            writes: Default::default(),
+            path,
         }
     }
-
     pub async fn reload_history(&self) {
-        let mut tasks = self.tasks.lock().await;
-        if tasks.is_empty() { *tasks = load_task_history(); }
+        let tasks = load(&self.path);
+        let mut state = self.state.lock().unwrap();
+        if state.tasks.is_empty() {
+            state.tasks = tasks
+        }
     }
-
-    // enqueue a task with semaphore slot (for checker, validate, proxy)
-    pub fn enqueue<F, Fut>(&self, id: String, kind: String, description: String, work: F)
-    where
-        F: FnOnce() -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
-    {
-        let info = TaskInfo {
+    fn reserve(
+        &self,
+        id: String,
+        kind: String,
+        description: String,
+    ) -> Result<Registration, String> {
+        let mut state = self.state.lock().unwrap();
+        if state.active.contains_key(&id) {
+            return Err("Task already active".into());
+        }
+        let token = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(Notify::new());
+        state.active.insert(
+            id.clone(),
+            Control {
+                token: token.clone(),
+                wake: wake.clone(),
+            },
+        );
+        state.tasks.push(TaskInfo {
             id: id.clone(),
             kind,
             description,
             status: TaskStatus::Queued,
-        };
-
-        let tasks = Arc::clone(&self.tasks);
-        let sem = Arc::clone(&self.semaphore);
-
-        let tasks_clone = Arc::clone(&tasks);
-        tokio::spawn(async move {
-            {
-                let mut list = tasks_clone.lock().await;
-                list.push(info);
-            }
-
-            let _permit = sem.acquire().await.unwrap();
-
-            {
-                let mut list = tasks_clone.lock().await;
-                if let Some(t) = list.iter_mut().find(|t| t.id == id) {
-                    t.status = TaskStatus::Running;
-                }
-            }
-
-            let result = work().await;
-
-            {
-                let mut list = tasks_clone.lock().await;
-                if let Some(t) = list.iter_mut().find(|t| t.id == id) {
-                    t.status = if result.is_ok() {
-                        TaskStatus::Done
-                    } else {
-                        TaskStatus::Failed
-                    };
-                }
-                trim_history(&mut list);
-                save_task_history(&list);
-            }
         });
+        Ok(Registration {
+            queue: self.clone(),
+            id,
+            token,
+            wake,
+            permit: None,
+        })
     }
 
-    // register a task that runs immediately (no semaphore) and get a cancellation token
     pub async fn register_task(
         &self,
         id: String,
         kind: String,
         description: String,
-    ) -> Arc<AtomicBool> {
-        let token = Arc::new(AtomicBool::new(true)); // true = running
-        {
-            let mut cancel_map = self.cancellation.lock().await;
-            cancel_map.insert(id.clone(), token.clone());
+    ) -> Result<Registration, String> {
+        let mut job = self.reserve(id, kind, description)?;
+        if !job.acquire().await {
+            return Err("Task cancelled".into());
         }
-        {
-            let mut list = self.tasks.lock().await;
-            list.push(TaskInfo {
-                id,
-                kind,
-                description,
-                status: TaskStatus::Running,
-            });
-        }
-        token
+        Ok(job)
     }
 
-    // mark task as done/failed/stopped
+    pub fn enqueue<F, Fut>(
+        &self,
+        id: String,
+        kind: String,
+        description: String,
+        work: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(Arc<AtomicBool>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = TaskStatus> + Send + 'static,
+    {
+        let mut job = self.reserve(id, kind, description)?;
+        tokio::spawn(async move {
+            if job.acquire().await {
+                let status = work(job.token.clone()).await;
+                job.queue.finish_status(&job.id, status).await;
+            }
+        });
+        Ok(())
+    }
+
+    fn close(&self, id: &str, owner: Option<&Arc<AtomicBool>>, status: TaskStatus) {
+        let mut state = self.state.lock().unwrap();
+        let Some(control) = state.active.get(id) else {
+            return;
+        };
+        if owner.is_some_and(|t| !Arc::ptr_eq(t, &control.token)) {
+            return;
+        }
+        let stopped = !control.token.load(Ordering::Acquire);
+        state.active.remove(id);
+        if let Some(t) = state.tasks.iter_mut().rev().find(|t| t.id == id) {
+            t.status = if stopped { TaskStatus::Stopped } else { status };
+        }
+        trim(&mut state.tasks);
+        self.writes.fetch_add(1, Ordering::Release);
+        drop(state);
+        let queue = self.clone();
+        tokio::spawn(async move {
+            // Snapshot under the writer lock so a delayed write cannot restore stale history.
+            let _guard = queue.writer.lock().await;
+            let tasks = queue.get_tasks().await;
+            let path = queue.path.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || crate::persistence::save(
+                    &path, &tasks, "history"
+                ))
+                .await,
+                Ok(Ok(()))
+            ) {
+                crate::persistence::warn("write");
+            }
+            queue.writes.fetch_sub(1, Ordering::Release);
+        });
+    }
+    pub async fn finish_status(&self, id: &str, status: TaskStatus) {
+        self.close(id, None, status)
+    }
     pub async fn finish_task(&self, id: &str, success: bool) {
-        {
-            let mut list = self.tasks.lock().await;
-            if let Some(t) = list.iter_mut().find(|t| t.id == id) {
-                let was_stopped = {
-                    let cancel_map = self.cancellation.lock().await;
-                    cancel_map
-                        .get(id)
-                        .map(|t| !t.load(Ordering::Relaxed))
-                        .unwrap_or(false)
-                };
-                t.status = if was_stopped {
-                    TaskStatus::Stopped
-                } else if success {
-                    TaskStatus::Done
-                } else {
-                    TaskStatus::Failed
-                };
-            }
-            trim_history(&mut list);
-            save_task_history(&list);
-        }
-        {
-            let mut cancel_map = self.cancellation.lock().await;
-            cancel_map.remove(id);
-        }
+        self.finish_status(
+            id,
+            if success {
+                TaskStatus::Done
+            } else {
+                TaskStatus::Failed
+            },
+        )
+        .await
     }
-
-    // stop a task by id
     pub async fn stop_task(&self, id: &str) -> bool {
-        let cancel_map = self.cancellation.lock().await;
-        if let Some(token) = cancel_map.get(id) {
-            token.store(false, Ordering::Relaxed);
-            true
-        } else {
-            false
+        let mut state = self.state.lock().unwrap();
+        let Some(control) = state.active.get(id) else {
+            return false;
+        };
+        control.token.store(false, Ordering::Release);
+        control.wake.notify_one();
+        if let Some(t) = state.tasks.iter_mut().rev().find(|t| t.id == id) {
+            t.status = TaskStatus::Stopping
         }
+        true
     }
-
-    #[allow(dead_code)]
-    pub async fn is_running(&self, id: &str) -> bool {
-        let cancel_map = self.cancellation.lock().await;
-        cancel_map
-            .get(id)
-            .map(|t| t.load(Ordering::Relaxed))
-            .unwrap_or(false)
-    }
-
     pub async fn get_tasks(&self) -> Vec<TaskInfo> {
-        self.tasks.lock().await.clone()
+        self.state.lock().unwrap().tasks.clone()
     }
-
-    pub async fn queue_size(&self) -> u32 {
-        let list = self.tasks.lock().await;
-        list.iter()
+    pub fn counts(&self) -> (u32, u32) {
+        let state = self.state.lock().unwrap();
+        let queued = state
+            .tasks
+            .iter()
             .filter(|t| t.status == TaskStatus::Queued)
-            .count() as u32
+            .count();
+        (queued as u32, (state.active.len() - queued) as u32)
     }
-
-    pub async fn running_count(&self) -> u32 {
-        let list = self.tasks.lock().await;
-        list.iter()
-            .filter(|t| t.status == TaskStatus::Running)
-            .count() as u32
+    pub fn active_count(&self) -> u32 {
+        let state = self.state.lock().unwrap();
+        state.active.len() as u32 + u32::from(self.writes.load(Ordering::Acquire) > 0)
     }
 }
 
-fn history_path() -> PathBuf {
-    crate::profile::root()
-        .join("task_history.json")
-}
-
-fn load_task_history() -> Vec<TaskInfo> {
-    let path = history_path();
-    if !path.exists() {
-        return Vec::new();
-    }
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            let mut tasks: Vec<TaskInfo> = serde_json::from_str(&content).unwrap_or_default();
-            for t in tasks.iter_mut() {
-                if t.status == TaskStatus::Running || t.status == TaskStatus::Queued {
-                    t.status = TaskStatus::Failed;
-                }
-            }
-            tasks
+fn load(path: &std::path::Path) -> Vec<TaskInfo> {
+    let mut tasks: Vec<TaskInfo> = crate::persistence::load(path, "history").unwrap_or_else(|_| {
+        crate::persistence::warn("history");
+        Vec::new()
+    });
+    for task in &mut tasks {
+        if task.status.active() {
+            task.status = TaskStatus::Failed
         }
-        Err(_) => Vec::new(),
     }
+    trim(&mut tasks);
+    tasks
 }
-
-fn save_task_history(tasks: &[TaskInfo]) {
-    let path = history_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    if let Ok(json) = serde_json::to_string(tasks) {
-        std::fs::write(&path, json).ok();
-    }
-}
-
-fn trim_history(tasks: &mut Vec<TaskInfo>) {
-    let active: Vec<TaskInfo> = tasks
+fn trim(tasks: &mut Vec<TaskInfo>) {
+    let mut discard = tasks
         .iter()
-        .filter(|t| t.status == TaskStatus::Queued || t.status == TaskStatus::Running)
-        .cloned()
-        .collect();
-    let mut completed: Vec<TaskInfo> = tasks
-        .iter()
-        .filter(|t| t.status != TaskStatus::Queued && t.status != TaskStatus::Running)
-        .cloned()
-        .collect();
-
-    if completed.len() > MAX_HISTORY {
-        completed = completed.split_off(completed.len() - MAX_HISTORY);
-    }
-
-    tasks.clear();
-    tasks.extend(completed);
-    tasks.extend(active);
+        .filter(|t| !t.status.active())
+        .count()
+        .saturating_sub(MAX_HISTORY);
+    tasks.retain(|t| {
+        if !t.status.active() && discard > 0 {
+            discard -= 1;
+            false
+        } else {
+            true
+        }
+    });
 }
 
-// global stop_task command
 #[tauri::command]
 pub async fn stop_task(
     task_id: String,
     queue: tauri::State<'_, TaskQueue>,
 ) -> Result<bool, String> {
     Ok(queue.stop_task(&task_id).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restart_closes_interrupted_tasks_and_keeps_old_history_format() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("history.json");
+        std::fs::write(&path,r#"[{"id":"a","kind":"x","description":"old","status":"Running"},{"id":"b","kind":"x","description":"old","status":"Done"}]"#).unwrap();
+        let history = load(&path);
+        assert_eq!(history[0].status, TaskStatus::Failed);
+        assert_eq!(history[1].status, TaskStatus::Done);
+        std::fs::remove_dir_all(root).unwrap()
+    }
+    #[tokio::test]
+    async fn shared_limit_cancellation_and_id_reuse() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let q = TaskQueue::at(1, root.join("history.json"));
+        let first = q
+            .register_task("one".into(), "test".into(), "first".into())
+            .await
+            .unwrap();
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = called.clone();
+        q.enqueue(
+            "two".into(),
+            "test".into(),
+            "queued".into(),
+            move |_| async move {
+                flag.store(true, Ordering::Release);
+                TaskStatus::Done
+            },
+        )
+        .unwrap();
+        assert_eq!(q.counts(), (1, 1));
+        assert!(q.stop_task("two").await);
+        assert!(q.stop_task("one").await);
+        assert!(!first.token.load(Ordering::Acquire));
+        drop(first);
+        let next = q
+            .register_task("one".into(), "test".into(), "again".into())
+            .await
+            .unwrap();
+        q.finish_status("one", TaskStatus::totals(1, 1)).await;
+        drop(next);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while q.active_count() > 0 {
+                tokio::task::yield_now().await
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!called.load(Ordering::Acquire));
+        assert_eq!(
+            load(&q.path).iter().map(|t| t.status).collect::<Vec<_>>(),
+            [
+                TaskStatus::Stopped,
+                TaskStatus::Stopped,
+                TaskStatus::Partial
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap()
+    }
 }

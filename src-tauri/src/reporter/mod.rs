@@ -146,13 +146,14 @@ pub async fn reporter_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "reporter".to_string(),
             t_with("reporter_task_name", &[("count", &ids.len().to_string())]),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     let mut message_files: HashMap<String, Vec<String>> = HashMap::new();
     if config.message_mode == "from_file" {
@@ -194,6 +195,7 @@ pub async fn reporter_start(
     };
 
     tokio::spawn(async move {
+        let _registration = registration;
         let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let total = ids.len();
         let mut handles = Vec::new();
@@ -244,7 +246,7 @@ pub async fn reporter_start(
         let _ = app.emit("reporter-log", t("done"));
 
         let queue: tauri::State<'_, TaskQueue> = app.state();
-        queue.finish_task(&task_id, true).await;
+        queue.finish_status(&task_id, crate::queue::TaskStatus::Finished).await;
     });
 
     Ok(tid)

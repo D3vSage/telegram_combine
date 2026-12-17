@@ -575,6 +575,7 @@ export const en = {
     noAccountsFiltered: "No accounts match the filters",
     proxyConnectionError: "Could not connect to proxy/TG",
     validationErrors: {
+      cancelled: "Validation cancelled.",
       session_missing: "Session file is missing. Import the account again.",
       session_read: "Could not read the session file: check the SQLite/Telethon format, file access and integrity. See the debug log for details.",
       metadata_read: "Could not read the account JSON. Check the format and file access; the original file was not overwritten.",

@@ -39,15 +39,17 @@ pub async fn cloner_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "cloner".to_string(),
             t_with("cloner_task_name", &[("id", &account_id)]),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     tokio::spawn(async move {
+        let _registration = registration;
         let result = run(&account_id, cfg, max_flood_wait, &app, token.clone()).await;
         match &result {
             Ok(_) => {

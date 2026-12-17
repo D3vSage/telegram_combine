@@ -1,7 +1,9 @@
+import { ResolveSelection, type ConflictReview } from "@/components/accounts/ResolveSelection";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Search, ChevronDown, Tag, Filter } from "lucide-react";
-import { useT } from "@/i18n";
+import { selectionConflicts } from "@/lib/selection";
+import { useI18n, useT } from "@/i18n";
 import {
   AFRICA_COUNTRIES,
   AMERICAS_COUNTRIES,
@@ -65,6 +67,10 @@ export function AccountPickerModal({ open, onClose, onSelect, title }: AccountPi
   const geoOptions = useMemo(() => buildGeoOptions(), [t]);
   const [accounts, setAccounts] = useState<AccountData[]>([]);
   const [roles, setRoles] = useState<string[]>([]);
+  const ru = useI18n().locale === "ru";
+  const [conflicts, setConflicts] = useState<ConflictReview | null>(null);
+  const [checking, setChecking] = useState(false);
+  const choiceVersion = useRef(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState("all");
@@ -103,6 +109,7 @@ export function AccountPickerModal({ open, onClose, onSelect, title }: AccountPi
     }, 1200);
   };
 
+  useEffect(() => { choiceVersion.current++; setConflicts(null); }, [open, selected]);
   const IS_DEV = !("__TAURI_INTERNALS__" in window);
 
   useEffect(() => {
@@ -398,6 +405,9 @@ export function AccountPickerModal({ open, onClose, onSelect, title }: AccountPi
           </table>
         </div>
 
+        {conflicts && <ResolveSelection review={conflicts} accounts={accounts}
+          onCancel={() => setConflicts(null)}
+          onApply={next => { setSelected(next); setConflicts(null); }} />}
         {/* footer */}
         <div className="px-6 py-4 border-t border-border flex items-center justify-between">
           <span className="text-sm text-muted-foreground">
@@ -432,8 +442,17 @@ export function AccountPickerModal({ open, onClose, onSelect, title }: AccountPi
               {t("common.cancel")}
             </button>
             <button
-              onClick={() => { onSelect(Array.from(selected)); onClose(); }}
-              disabled={selected.size === 0}
+              onClick={async () => {
+                const version = choiceVersion.current;
+                const ids = [...selected];
+                setChecking(true);
+                const groups = await selectionConflicts(ids, ru);
+                setChecking(false);
+                if (!groups || version !== choiceVersion.current) return;
+                if (groups.length) setConflicts({ ids, groups });
+                if (groups.length === 0) { onSelect(ids); onClose(); }
+              }}
+              disabled={checking || selected.size === 0}
               className="rounded-md border border-primary/50 bg-primary/10 px-4 py-2 text-sm text-primary font-medium hover:bg-primary/20 transition disabled:opacity-30 disabled:cursor-not-allowed"
             >
               {t("accountPicker.select", { count: selected.size })}

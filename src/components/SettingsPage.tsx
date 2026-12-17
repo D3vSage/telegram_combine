@@ -39,7 +39,7 @@ export function SettingsPage() {
       // turning OFF - just save
       const updated = { ...settings, allow_no_proxy: false };
       setSettings(updated);
-      if (!IS_DEV) await invoke("save_settings", { settings: updated });
+      if (!IS_DEV) await invoke("patch_settings", { patch: { allow_no_proxy: updated.allow_no_proxy } });
     }
   };
 
@@ -47,7 +47,7 @@ export function SettingsPage() {
     const updated = { ...settings, allow_no_proxy: true };
     setSettings(updated);
     setWarning(false);
-    if (!IS_DEV) await invoke("save_settings", { settings: updated });
+    if (!IS_DEV) await invoke("patch_settings", { patch: { allow_no_proxy: updated.allow_no_proxy } });
   };
 
   const handleLlmChange = async (key: keyof AppSettings, value: string) => {

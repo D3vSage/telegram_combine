@@ -183,13 +183,14 @@ pub async fn inviter_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "inviter".to_string(),
             t_with("inviter_task_name", &[("count", &ids.len().to_string())]),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     // Resolve targets list
     let targets: Vec<String> = if !config.targets.is_empty() {
@@ -289,6 +290,7 @@ pub async fn inviter_start(
     let usernames_arc = Arc::new(usernames);
 
     tokio::spawn(async move {
+        let _registration = registration;
         let is_admin_mode = config.mode == "admin" && !config.admin_account_id.is_empty();
         let main_id = if is_admin_mode {
             Some(config.admin_account_id.clone())
@@ -466,7 +468,7 @@ pub async fn inviter_start(
 
         let _ = app.emit("inviter-log", t("done"));
         let queue: tauri::State<'_, TaskQueue> = app.state();
-        queue.finish_task(&task_id, true).await;
+        queue.finish_status(&task_id, crate::queue::TaskStatus::Finished).await;
     });
     Ok(tid)
 }

@@ -1,3 +1,6 @@
+import { ResolveSelection, type ConflictReview } from "@/components/accounts/ResolveSelection";
+import { indexAccounts, searchTerm, retainSelection } from "@/lib/accountSearch";
+import { selectionConflicts } from "@/lib/selection";
 import { useI18n } from "@/i18n";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -61,7 +64,7 @@ const agingLabels: Record<AgingFilter, string> = {
   more: "more",
 };
 
-export function AccountsPage() {
+export function AccountsPage({ active = true }: { active?: boolean }) {
   const t = useT();
   const geoOptions = useMemo(() => buildGeoOptions(), [t]);
   const [accounts, setAccounts] = useState<AccountData[]>([]);
@@ -150,38 +153,50 @@ export function AccountsPage() {
 
   const IS_DEV = !("__TAURI_INTERNALS__" in window);
 
+  const revision = useRef<number | null>(null);
+  const refreshing = useRef(false);
+  const dirty = useRef(false);
   const refreshAccounts = async () => {
     if (IS_DEV) return;
-    const data = await invoke<{ accounts: AccountData[]; stats: AccountsStats }>("get_accounts_with_stats");
-    setAccounts(data.accounts);
-    setStats(data.stats);
+    if (refreshing.current) { dirty.current = true; return; }
+    refreshing.current = true;
+    try {
+      do {
+        dirty.current = false;
+        const data = await invoke<{ revision: number; accounts: AccountData[]; stats: AccountsStats } | null>(
+          "get_accounts_with_stats", { revision: revision.current });
+        if (!data) continue;
+        revision.current = data.revision;
+        setAccounts(data.accounts);
+        setStats(data.stats);
+        setSelected(prev => retainSelection(prev, data.accounts));
+      } while (dirty.current);
+    } catch { toast.error(t("common.error"), { id: "accounts-refresh" }); }
+    finally { refreshing.current = false; }
   };
 
   useEffect(() => {
-    if (IS_DEV) {
-      setAccounts([]);
-      setStats({ total: 0, clean: 0, restricted: 0 });
-      setRoles([]);
-      return;
-    }
-    refreshAccounts();
-    invoke<string[]>("get_roles").then(setRoles);
-
-    // listen for backend event signaling account data changed
-    let unlisten: (() => void) | null = null;
-    import("@tauri-apps/api/event").then(({ listen }) => {
-      listen<void>("accounts-changed", () => {
-        refreshAccounts();
-      }).then((fn) => { unlisten = fn; });
-    });
-
-    // fallback refresh every 3 seconds (covers manual json edits)
-    const interval = setInterval(refreshAccounts, 3000);
-    return () => {
-      clearInterval(interval);
-      if (unlisten) unlisten();
+    if (IS_DEV || !active) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      if (disposed || document.hidden || timer) return;
+      timer = setTimeout(() => { timer = undefined; void refreshAccounts(); }, 180);
     };
-  }, []);
+    void refreshAccounts();
+    invoke<string[]>("get_roles").then(setRoles);
+    const subscription = import("@tauri-apps/api/event").then(({ listen }) =>
+      listen<void>("accounts-changed", schedule));
+    const interval = setInterval(schedule, 5000);
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", schedule);
+      void subscription.then(remove => remove());
+    };
+  }, [active]);
 
   // poll validating ids while validation is running
   useEffect(() => {
@@ -223,8 +238,11 @@ export function AccountsPage() {
     };
   }, [validating]);
 
+  const searching = Boolean(search);
+  const searchable = useMemo(() => searching ? indexAccounts(accounts) : [], [accounts, searching]);
   const filtered = useMemo(() => {
-    return accounts.filter((a) => {
+    const query = searchTerm(search);
+    return accounts.filter((a, index) => {
       if (roleFilter !== "all" && a.role !== roleFilter) return false;
       if (geoFilter !== "all") {
         if (geoFilter === "cis" && !CIS_COUNTRIES.includes(a.geo)) return false;
@@ -244,13 +262,7 @@ export function AccountsPage() {
       if (agingFilter !== "all") {
         if (!matchAging(a.aging, agingFilter)) return false;
       }
-      if (search) {
-        const s = search.toLowerCase().replace(/^\+/, "");
-        const inPhone = a.phone.toLowerCase().includes(s);
-        const inName = a.name.toLowerCase().includes(s);
-        const inUsername = a.username.toLowerCase().includes(s);
-        if (!inPhone && !inName && !inUsername) return false;
-      }
+      if (query && !searchable[index].includes(query)) return false;
       // Premium filter
       if (filterPremium === "yes" && !a.premium) return false;
       if (filterPremium === "no" && a.premium) return false;
@@ -290,7 +302,7 @@ export function AccountsPage() {
       }
       return true;
     });
-  }, [accounts, roleFilter, geoFilter, agingFilter, search, filterPremium, filterTwoFa, filterHasUsername, filterDetailedStatus, filterIdMin, filterIdMax]);
+  }, [accounts, searchable, roleFilter, geoFilter, agingFilter, search, filterPremium, filterTwoFa, filterHasUsername, filterDetailedStatus, filterIdMin, filterIdMax]);
 
   const [sortCol, setSortCol] = useState<string | null>(null);
   const [sortAsc, setSortAsc] = useState(true);
@@ -336,6 +348,7 @@ export function AccountsPage() {
     return arr;
   }, [filtered, sortCol, sortAsc]);
 
+  useEffect(() => { setPage(p => Math.min(p, Math.max(0, Math.ceil(sorted.length / pageSize) - 1))); }, [sorted.length]);
   const allSelected = sorted.length > 0 && sorted.every((a) => selected.has(a.id));
   const hasSelection = selected.size > 0;
 
@@ -386,53 +399,43 @@ export function AccountsPage() {
     if (roleFilter === role) setRoleFilter("all");
   };
 
-  const handleValidate = async () => {
-    if (IS_DEV) return;
-
-    // check if allow_no_proxy is disabled and accounts have no proxy
-    const settings = await invoke<{ allow_no_proxy: boolean }>("get_settings").catch(() => ({ allow_no_proxy: false }));
-    if (!settings.allow_no_proxy) {
-      const ids = Array.from(selected);
-      const allHaveProxy = await invoke<boolean>("check_accounts_have_proxy", { ids });
-      if (!allHaveProxy) {
-        setNoProxyWarning(true);
-        return;
-      }
-    }
-
-    const ids = Array.from(selected);
-    setValidatingIds(new Set(ids));
-    setValidating(true);
-    setSelected(new Set());
-    await invoke("enqueue_validate", { ids, checkRestrictions, check2fa, checkAging: true, threads: validateThreads });
-    await refreshAccounts();
+  const [conflicts, setConflicts] = useState<ConflictReview | null>(null);
+  const allowBatch = async (ids: string[]) => {
+    const groups = await selectionConflicts(ids, ru);
+    if (!groups) return false;
+    if (!groups.length) return true;
+    setConflicts({ ids, groups });
+    return false;
   };
 
-  const handleValidateAll = async () => {
-    if (IS_DEV) return;
-
-    const ids = accounts.map((a) => a.id);
-    if (ids.length === 0) return;
-
-    const settings = await invoke<{ allow_no_proxy: boolean }>("get_settings").catch(() => ({ allow_no_proxy: false }));
-    if (!settings.allow_no_proxy) {
-      const allHaveProxy = await invoke<boolean>("check_accounts_have_proxy", { ids });
-      if (!allHaveProxy) {
+  const startingValidation = useRef(false);
+  const startValidation = async (ids: string[]) => {
+    if (IS_DEV || !ids.length || validating || startingValidation.current) return;
+    startingValidation.current = true;
+    try {
+      if (!await allowBatch(ids)) return;
+      const settings = await invoke<{ allow_no_proxy: boolean }>("get_settings");
+      if (!settings.allow_no_proxy && !await invoke<boolean>("check_accounts_have_proxy", { ids })) {
+        setPendingValidateIds(ids);
         setNoProxyWarning(true);
         return;
       }
+      await invoke("enqueue_validate", { ids, checkRestrictions, check2fa, checkAging: true, threads: validateThreads });
+      setValidatingIds(new Set(ids));
+      setValidating(true);
+      setSelected(new Set());
+      await refreshAccounts();
+    } catch {
+      toast.error(ru ? "Не удалось запустить проверку. Проверьте очередь задач." : "Could not start validation. Check the task queue.");
+    } finally {
+      startingValidation.current = false;
     }
-
-    setValidatingIds(new Set(ids));
-    setValidating(true);
-    setSelected(new Set());
-    await invoke("enqueue_validate", { ids, checkRestrictions, check2fa, checkAging: true, threads: validateThreads });
-    await refreshAccounts();
   };
 
   const handleReauth = async () => {
     if (IS_DEV) return;
     const ids = Array.from(selected);
+    if (!await allowBatch(ids)) return;
     setReauthRunning(true);
     setSelected(new Set());
     try {
@@ -555,6 +558,16 @@ export function AccountsPage() {
       "import_accounts", { paths, format: actualFormat }
     );
 
+    const failures = results.flatMap((row, i) => {
+      if (row.success || row.error === "duplicate" || row.error === "local_passcode") return [];
+      const message = row.error === "invalid_json" ? (ru ? "Неверный JSON" : "Invalid JSON")
+        : row.error === "invalid_archive" ? (ru ? "Не удалось распаковать архив" : "Archive extraction failed")
+        : ru ? "Проверьте исходные файлы и доступ к диску" : "Check input files and disk access";
+      return ["#" + (i + 1) + " · " + message];
+    });
+    if (failures.length) toast.error((ru ? "Ошибки импорта " : "Import errors ") + failures.length + "/" + results.length, {
+      description: failures.slice(0, 8).join(" · "), closeButton: true, duration: Infinity
+    });
     // check for duplicates
     const dupeCount = results.filter((r) => !r.success && r.error === "duplicate").length;
     if (dupeCount > 0) {
@@ -618,6 +631,9 @@ export function AccountsPage() {
 
   return (
     <div className="space-y-6">
+      {conflicts && <ResolveSelection review={conflicts} accounts={accounts}
+          onCancel={() => setConflicts(null)}
+          onApply={next => { setSelected(next); setConflicts(null); }} />}
       {/* stat cards */}
       <div className="grid grid-cols-3 gap-4">
         <StatBlock icon={Users} label={t("accounts.allAccounts")} value={stats.total} active />
@@ -757,7 +773,7 @@ export function AccountsPage() {
                   />
                 </div>
                 <button
-                  onClick={() => { setValidateDropdownOpen(false); handleValidate(); }}
+                  onClick={() => { setValidateDropdownOpen(false); void startValidation([...selected]); }}
                   disabled={validating}
                   className="w-full rounded-md bg-primary/10 border border-primary/30 px-3 py-1.5 text-sm font-medium text-primary hover:bg-primary/20 transition disabled:opacity-50"
                 >
@@ -880,7 +896,7 @@ export function AccountsPage() {
                     />
                   </div>
                   <button
-                    onClick={() => { setValidateAllDropdownOpen(false); handleValidateAll(); }}
+                    onClick={() => { setValidateAllDropdownOpen(false); void startValidation(accounts.map(a => a.id)); }}
                     disabled={validating}
                     className="w-full rounded-md bg-primary/10 border border-primary/30 px-3 py-1.5 text-sm font-medium text-primary hover:bg-primary/20 transition disabled:opacity-50"
                   >
@@ -1234,7 +1250,7 @@ export function AccountsPage() {
                 {t("common.ok")}
               </button>
               <button
-                onClick={() => { setNoProxyWarning(false); setPendingValidateAfterDistribute(true); setPendingValidateIds(Array.from(selected)); setProxyDistributeOpen(true); }}
+                onClick={() => { setNoProxyWarning(false); setPendingValidateAfterDistribute(true); setProxyDistributeOpen(true); }}
                 className="flex-1 rounded-md border border-primary/50 bg-primary/10 px-3 py-2 text-sm text-primary font-medium hover:bg-primary/20 transition"
               >
                 {t("accounts.distributeBtn")}
@@ -1265,20 +1281,14 @@ export function AccountsPage() {
       )}
       {proxyDistributeOpen && (
         <ProxyDistributeDialog
-          onClose={() => setProxyDistributeOpen(false)}
+          onClose={() => { setProxyDistributeOpen(false); setPendingValidateAfterDistribute(false); }}
           onDone={async () => {
             await refreshAccounts();
             if (pendingValidateAfterDistribute) {
               setPendingValidateAfterDistribute(false);
-              const ids = pendingValidateIds.length > 0 ? pendingValidateIds : accounts.map(a => a.id);
+              const ids = pendingValidateIds;
               setPendingValidateIds([]);
-              if (ids.length > 0 && !IS_DEV) {
-                setValidating(true);
-                setValidatingIds(new Set(ids));
-                setSelected(new Set());
-                await invoke("enqueue_validate", { ids, checkRestrictions, check2fa, checkAging: true, threads: validateThreads });
-                await refreshAccounts();
-              }
+              await startValidation(ids);
             }
           }}
         />

@@ -65,7 +65,7 @@ pub async fn first_comment_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "first_comment".to_string(),
@@ -74,7 +74,8 @@ pub async fn first_comment_start(
                 &[("count", &ids.len().to_string())],
             ),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     let config = Arc::new(config);
 
@@ -97,6 +98,7 @@ pub async fn first_comment_start(
     }
 
     tokio::spawn(async move {
+        let _registration = registration;
         // Check for spam-blocked accounts and warn
         {
             let storage = crate::accounts::commands::get_storage_pub();
@@ -197,7 +199,7 @@ pub async fn first_comment_start(
         let _ = app.emit("first-comment-log", t("done"));
 
         let queue: tauri::State<'_, TaskQueue> = app.state();
-        queue.finish_task(&task_id, true).await;
+        queue.finish_status(&task_id, crate::queue::TaskStatus::Finished).await;
     });
 
     Ok(tid)

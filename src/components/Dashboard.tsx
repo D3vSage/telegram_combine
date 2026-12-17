@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { useState, useEffect, useMemo, lazy, Suspense } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -160,20 +161,50 @@ export function Dashboard() {
       return;
     }
     invoke<string>("get_version").then(setVersion);
-    invoke<DashboardStats>("get_stats").then(setStats);
-
-    // refresh stats periodically
-    const interval = setInterval(() => {
-      invoke<DashboardStats>("get_stats").then(setStats);
-    }, 5000);
-    return () => clearInterval(interval);
   }, []);
+
+  useEffect(() => {
+    if (active !== "dashboard" || !("__TAURI_INTERNALS__" in window)) return;
+    let disposed = false;
+    let pending = false;
+    const load = async () => {
+      if (document.hidden || pending) return;
+      pending = true;
+      try {
+        const next = await invoke<DashboardStats>("get_stats");
+        if (!disposed) setStats(prev => prev?.accounts === next.accounts && prev.proxies === next.proxies ? prev : next);
+      } finally { pending = false; }
+    };
+    void load();
+    const interval = setInterval(load, 5000);
+    return () => { disposed = true; clearInterval(interval); };
+  }, [active]);
+
+  const { locale: uiLocale } = useI18n();
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    const check = async () => {
+      const warnings = await invoke<string[]>("storage_warnings");
+      for (const kind of warnings) {
+        const ru = uiLocale === "ru";
+        const message = kind === "cleanup"
+          ? (ru ? "Часть временных файлов не удалена. Проверьте права доступа." : "Some temporary files remain. Check permissions.")
+          : kind === "write"
+          ? (ru ? "Ошибка записи на диск. Проверьте свободное место и права доступа." : "Write failed. Check free space and permissions.")
+          : (ru ? "Ошибка чтения. Проверьте восстановленные данные и резервную копию." : "Read failed. Check recovered data and backup.");
+        toast.warning(message, { id: kind, description: kind === "history" ? "task_history.json" : kind === "settings" ? "settings.json" : undefined, duration: Infinity, closeButton: true });
+      }
+    };
+    void check();
+    const timer = setInterval(check, 4000);
+    return () => clearInterval(timer);
+  }, [uiLocale]);
 
   const renderContent = () => {
     return (
       <Suspense fallback={<PageFallback />}>
         <div style={{ display: active === "dashboard" ? "block" : "none" }}>
-          {stats ? <DashboardHome stats={stats} /> : null}
+          {active === "dashboard" && stats ? <DashboardHome stats={stats} /> : null}
         </div>
         {visited.has("proxies") && (
           <div style={{ display: active === "proxies" ? "block" : "none" }}>
@@ -182,7 +213,7 @@ export function Dashboard() {
         )}
         {visited.has("accounts") && (
           <div style={{ display: active === "accounts" ? "block" : "none" }}>
-            <AccountsPage />
+            <AccountsPage active={active === "accounts"} />
           </div>
         )}
         {visited.has("checker") && (
@@ -436,11 +467,22 @@ function NavBtn({
 
 function DashboardHome({ stats }: { stats: DashboardStats }) {
   const t = useT();
+  const ru = useI18n().locale === "ru";
   const [tasks, setTasks] = useState<{ id: string; kind: string; description: string; status: string }[]>([]);
   useEffect(() => {
     const IS_DEV = !("__TAURI_INTERNALS__" in window);
     if (IS_DEV) return;
-    const load = () => invoke<{ id: string; kind: string; description: string; status: string }[]>("get_task_queue").then(setTasks);
+    let previous = "";
+    let pending = false;
+    const load = async () => {
+      if (document.hidden || pending) return;
+      pending = true;
+      try {
+        const next = await invoke<typeof tasks>("get_task_queue");
+        const serialized = JSON.stringify(next);
+        if (previous !== serialized) { previous = serialized; setTasks(next); }
+      } finally { pending = false; }
+    };
     load();
     const interval = setInterval(load, 3000);
     return () => clearInterval(interval);
@@ -477,6 +519,8 @@ function DashboardHome({ stats }: { stats: DashboardStats }) {
     return map[kind] || kind;
   };
 
+  const isActive = (task: typeof tasks[number]) => ["Running", "Queued", "Stopping"].includes(task.status);
+  const recent = [...tasks.filter(isActive), ...tasks.filter(task => !isActive(task)).slice(-4).reverse()];
   const statusColor = (s: string) => {
     switch (s) {
       case "Done": return "oklch(0.65 0.1 150)";
@@ -493,6 +537,10 @@ function DashboardHome({ stats }: { stats: DashboardStats }) {
       case "Running": return t("dashboard.statusRunning");
       case "Queued": return t("dashboard.statusQueued");
       case "Failed": return t("dashboard.statusFailed");
+      case "Stopping": return ru ? "Останавливается" : "Stopping";
+      case "Stopped": return ru ? "Остановлено" : "Stopped";
+      case "Finished": return ru ? "Завершено · см. журнал" : "Finished · see log";
+      case "Partial": return ru ? "Частично" : "Partial";
       default: return s;
     }
   };
@@ -511,13 +559,20 @@ function DashboardHome({ stats }: { stats: DashboardStats }) {
             {tasks.length === 0 && (
               <div className="text-sm text-muted-foreground py-4 text-center">{t("dashboard.noTasks")}</div>
             )}
-            {tasks.slice(-4).reverse().map((task) => (
-              <div key={task.id} className="flex items-center justify-between rounded-md border border-border bg-background/40 px-4 py-3">
+            {recent.map((task, index) => (
+              <div key={task.id + index} className="flex items-center justify-between rounded-md border border-border bg-background/40 px-4 py-3">
                 <div>
                   <div className="text-sm font-medium">{task.description}</div>
                   <div className="text-xs text-muted-foreground">{localizeKind(task.kind)}</div>
                 </div>
-                <StatusBadge label={statusLabel(task.status)} color={statusColor(task.status)} />
+                <div className="flex items-center gap-2">
+                  <StatusBadge label={statusLabel(task.status)} color={statusColor(task.status)} />
+                  {isActive(task) && task.status !== "Stopping" && <button className="text-xs text-destructive" onClick={async () => {
+                    if (await invoke<boolean>("stop_task", { taskId: task.id })) {
+                      setTasks(prev => prev.map(item => item === task ? { ...item, status: "Stopping" } : item));
+                    }
+                  }}>{t("common.stop")}</button>}
+                </div>
               </div>
             ))}
           </div>

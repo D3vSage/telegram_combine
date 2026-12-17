@@ -462,6 +462,15 @@ pub async fn registrar_start(
         .await
         .map_err(|_| "Telegram Android releases worker failed")??;
     let task_id = uuid::Uuid::new_v4().to_string();
+    let queue: tauri::State<'_, TaskQueue> = app.state();
+    let registration = queue
+        .register_task(
+            task_id.clone(),
+            "registrar".into(),
+            "Account registration".into(),
+        )
+        .await?;
+    let token = registration.token.clone();
     let (database, _) = RegistrarDatabase::create(&task_id)?;
     let output = registrar_directory().join(&task_id);
     std::fs::create_dir_all(&output)
@@ -479,14 +488,6 @@ pub async fn registrar_start(
         results_directory: storage.tdatas_dir().to_string_lossy().into_owned(),
     };
     database.save_progress(&progress)?;
-    let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
-        .register_task(
-            task_id.clone(),
-            "registrar".into(),
-            "Account registration".into(),
-        )
-        .await;
     let context = Arc::new(Context {
         mailboxes,
         mailbox_index: AtomicUsize::new(0),
@@ -509,6 +510,7 @@ pub async fn registrar_start(
     });
     let response_id = task_id.clone();
     tokio::spawn(async move {
+        let _registration = registration;
         let result = run_task(context.clone()).await;
         if let Err(error) = &result {
             context.log(0, &safe_error(error));

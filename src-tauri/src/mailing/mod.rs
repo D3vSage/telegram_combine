@@ -151,13 +151,14 @@ pub async fn mailing_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "mailing".to_string(),
             t_with("mailing_task_name", &[("count", &ids.len().to_string())]),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     let usernames: Vec<String> = if config.mode == "usernames" && !config.usernames_path.is_empty()
     {
@@ -186,6 +187,7 @@ pub async fn mailing_start(
         init_mailing_db(&config.output_path).map(|c| Arc::new(std::sync::Mutex::new(c)));
 
     tokio::spawn(async move {
+        let _registration = registration;
         let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let total = ids.len();
         let mut handles = Vec::new();
@@ -233,7 +235,7 @@ pub async fn mailing_start(
         }
         let _ = app.emit("mailing-log", t("done"));
         let queue: tauri::State<'_, TaskQueue> = app.state();
-        queue.finish_task(&task_id, true).await;
+        queue.finish_status(&task_id, crate::queue::TaskStatus::Finished).await;
     });
     Ok(tid)
 }

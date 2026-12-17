@@ -89,31 +89,30 @@ impl Default for AppSettings {
 
 impl AppSettings {
     fn path() -> std::path::PathBuf {
-        crate::profile::root()
-            .join("settings.json")
+        crate::profile::root().join("settings.json")
     }
 
     pub fn load() -> Self {
-        let path = Self::path();
-        if path.exists() {
-            std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|c| serde_json::from_str(&c).ok())
-                .unwrap_or_default()
-        } else {
+        let _guard = SETTINGS.lock().unwrap();
+        Self::read().unwrap_or_else(|_| {
+            crate::persistence::warn("settings");
             Self::default()
-        }
+        })
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let path = Self::path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-        let content = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, content).map_err(|e| e.to_string())
+    fn read() -> std::io::Result<Self> {
+        crate::persistence::load(&Self::path(), "settings")
+    }
+
+    fn save(&self) -> Result<(), String> {
+        crate::persistence::save(&Self::path(), self, "settings").map_err(|e| {
+            crate::persistence::warn("write");
+            e.to_string()
+        })
     }
 }
+
+static SETTINGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[tauri::command]
 pub fn get_settings() -> AppSettings {
@@ -122,6 +121,7 @@ pub fn get_settings() -> AppSettings {
 
 #[tauri::command]
 pub fn save_settings(settings: AppSettings) -> Result<(), String> {
+    let _guard = SETTINGS.lock().unwrap();
     settings.save()
 }
 
@@ -139,7 +139,8 @@ fn patch_u32(patch: &serde_json::Value, key: &str, field: &mut u32) -> Result<()
 // partial update: load existing, merge provided fields, save
 #[tauri::command]
 pub fn patch_settings(patch: serde_json::Value) -> Result<(), String> {
-    let mut current = AppSettings::load();
+    let _guard = SETTINGS.lock().unwrap();
+    let mut current = AppSettings::read().map_err(|e| e.to_string())?;
     if let Some(v) = patch.get("allow_no_proxy").and_then(|v| v.as_bool()) {
         current.allow_no_proxy = v;
     }
@@ -185,4 +186,30 @@ pub fn patch_settings(patch: serde_json::Value) -> Result<(), String> {
         current.validate_check_aging = v;
     }
     current.save()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_settings_recover_and_invalid_copies_are_not_overwritten_on_read() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let backup = dir.join("settings.json.bak");
+        std::fs::write(&path, r#"{"checker_threads":7}"#).unwrap();
+        let read = || crate::persistence::load::<AppSettings>(&path, "settings");
+        let old = read().unwrap();
+        assert_eq!(old.checker_threads, 7);
+        assert_eq!(old.account_threads, 5);
+        crate::persistence::save(&path, &AppSettings::default(), "settings").unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(read().unwrap().checker_threads, 7);
+        std::fs::write(&path, b"{").unwrap();
+        std::fs::write(&backup, b"[").unwrap();
+        assert!(read().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"[");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

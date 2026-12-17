@@ -118,7 +118,7 @@ pub async fn parser_start(
     let tid = task_id.clone();
 
     let queue: tauri::State<'_, TaskQueue> = app.state();
-    let token = queue
+    let registration = queue
         .register_task(
             task_id.clone(),
             "parser".to_string(),
@@ -130,12 +130,14 @@ pub async fn parser_start(
                 ],
             ),
         )
-        .await;
+        .await?;
+    let token = registration.token.clone();
 
     let cfg = Arc::new(config);
     let max_flood_wait = cfg.max_flood_wait;
 
     tokio::spawn(async move {
+        let _registration = registration;
         let result = run_batch(
             ids,
             targets,
@@ -156,7 +158,9 @@ pub async fn parser_start(
             }
         }
         let queue: tauri::State<'_, TaskQueue> = app.state();
-        queue.finish_task(&task_id, result.is_ok()).await;
+        queue
+            .finish_status(&task_id, result.unwrap_or(crate::queue::TaskStatus::Failed))
+            .await;
     });
 
     Ok(tid)
@@ -228,7 +232,7 @@ async fn run_batch(
     max_flood_wait: u64,
     app: &tauri::AppHandle,
     token: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<crate::queue::TaskStatus, String> {
     let total_targets = targets.len();
     emit(
         app,
@@ -246,7 +250,7 @@ async fn run_batch(
     let output_path = resolve_output_path(&cfg.output_path, &0);
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).ok();
+            std::fs::create_dir_all(parent).map_err(|_| t("storage_write_failed"))?;
         }
     }
     let db = Arc::new(std::sync::Mutex::new(init_db(&output_path)?));
@@ -260,6 +264,7 @@ async fn run_batch(
 
     // shared target queue
     let target_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let successful = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let groups_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let total_users = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -286,6 +291,7 @@ async fn run_batch(
         let db = db.clone();
         let target_idx = target_idx.clone();
         let targets = targets.clone();
+        let successful = successful.clone();
         let groups_done = groups_done.clone();
         let total_users = total_users.clone();
         let token_clone = token.clone();
@@ -338,6 +344,7 @@ async fn run_batch(
 
                 match result {
                     Ok(collected) => {
+                        successful.fetch_add(1, Ordering::Relaxed);
                         let total = total_users.fetch_add(collected as usize, Ordering::Relaxed)
                             + collected as usize;
                         let _ = app_clone.emit(
@@ -368,7 +375,10 @@ async fn run_batch(
                                 "UPDATE group_info SET status = ?1 WHERE link = ?2",
                                 params![&format!("error: {}", e), target],
                             )
-                            .ok();
+                            .unwrap_or_else(|_| {
+                                crate::persistence::warn("write");
+                                0
+                            });
                         }
                         let _ = app_clone.emit(
                             "parser-progress",
@@ -403,8 +413,12 @@ async fn run_batch(
                 &[("path", &txt_path.display().to_string())],
             ),
         );
-        if let Ok(db) = db.lock() {
-            export_txt(&db, &txt_path);
+        if txt_path == output_path {
+            return Err(t("storage_write_failed"));
+        }
+        {
+            let conn = db.lock().map_err(|_| t("storage_write_failed"))?;
+            export_txt(&conn, &txt_path).map_err(|_| t("storage_write_failed"))?;
         }
         emit(
             app,
@@ -424,30 +438,38 @@ async fn run_batch(
             &[("done", &done.to_string()), ("total", &total.to_string())],
         ),
     );
-    Ok(())
+    let ok = successful.load(Ordering::Relaxed);
+    Ok(crate::queue::TaskStatus::totals(
+        ok as u32,
+        total_targets.saturating_sub(ok) as u32,
+    ))
 }
 
-fn export_txt(db: &rusqlite::Connection, path: &PathBuf) {
-    use std::io::Write;
-    let mut stmt =
-        match db.prepare("SELECT username FROM users WHERE username != '' ORDER BY username") {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-    let mut file = match std::fs::File::create(path) {
-        Ok(f) => f,
-        Err(_) => return,
-    };
-    let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-    let mut seen = std::collections::HashSet::new();
-    for row in rows.flatten() {
-        if seen.insert(row.clone()) {
-            let _ = writeln!(file, "@{}", row);
+fn export_txt(db: &rusqlite::Connection, path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write};
+    crate::persistence::replace(path, |file| {
+        let mut writer = BufWriter::new(file);
+        let mut stmt = db
+            .prepare("SELECT DISTINCT username FROM users WHERE username != '' ORDER BY username")
+            .map_err(std::io::Error::other)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(std::io::Error::other)?;
+        for row in rows {
+            writeln!(writer, "@{}", row.map_err(std::io::Error::other)?)?;
         }
-    }
+        writer.flush()
+    })
+}
+
+#[test]
+fn failed_export_keeps_existing_file() {
+    let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::write(&path, "previous").unwrap();
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    assert!(export_txt(&db, &path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+    std::fs::remove_file(path).unwrap()
 }
 
 /// Run parser for a single target group. Returns number of users collected.
@@ -503,7 +525,7 @@ async fn run_single_target(
                         "UPDATE group_info SET status = 'not_group' WHERE link = ?1",
                         params![target],
                     )
-                    .ok();
+                    .map_err(|_| t("storage_write_failed"))?;
                 }
                 return Err(t("parser_broadcast_not_group"));
             }
@@ -523,7 +545,7 @@ async fn run_single_target(
                             "UPDATE group_info SET status = 'no_access' WHERE link = ?1",
                             params![target],
                         )
-                        .ok();
+                        .map_err(|_| t("storage_write_failed"))?;
                     }
                     return Err(t("parser_no_admin_rights"));
                 }
@@ -545,7 +567,7 @@ async fn run_single_target(
                 resolved.username_hint.as_deref().unwrap_or(""),
                 resolved.is_broadcast as i32,
             ],
-        ).ok();
+        ).map_err(|_| t("storage_write_failed"))?;
     }
 
     // dispatch to the appropriate method
@@ -598,7 +620,7 @@ async fn run_single_target(
             "UPDATE group_info SET status = 'done', users_collected = ?1 WHERE channel_id = ?2",
             params![collected as i64, resolved.channel_id],
         )
-        .ok();
+        .map_err(|_| t("storage_write_failed"))?;
     }
 
     // leave group if configured
@@ -777,7 +799,7 @@ async fn run_participants_mode(
                     if !passes_filters(&u, cfg) {
                         continue;
                     }
-                    insert_user_participant(db, &u, resolved.channel_id);
+                    insert_user_participant(db, &u, resolved.channel_id)?;
                     collected += 1;
                     char_collected += 1;
                 }
@@ -862,7 +884,7 @@ async fn run_participants_mode(
                 if !passes_filters(&u, cfg) {
                     continue;
                 }
-                insert_user_participant(db, &u, resolved.channel_id);
+                insert_user_participant(db, &u, resolved.channel_id)?;
                 collected += 1;
                 if collected % 100 == 0 {
                     emit(
@@ -990,7 +1012,7 @@ async fn run_messages_mode(
             db,
             &mut collected,
             resolved.channel_id,
-        );
+        )?;
         total_messages += messages_batch.message_count;
 
         if messages_batch.message_count == 0 {
@@ -1208,14 +1230,14 @@ async fn run_comments_mode(
                                 "INSERT INTO users (user_id, access_hash, username, phone, first_name, last_name, is_bot, is_deleted, premium, status, source, source_group, msg_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'unknown','comment',?10,?11)
                                  ON CONFLICT(user_id) DO UPDATE SET source = excluded.source, source_group = excluded.source_group, msg_id = excluded.msg_id",
                                 params![u.id, u.access_hash, u.username, u.phone, u.first_name, u.last_name, u.bot as i32, u.deleted as i32, u.premium as i32, resolved.channel_id, reply.id],
-                            ).ok();
+                            ).map_err(|_| t("storage_write_failed"))?;
                         } else {
                             let db = db.lock().unwrap();
                             db.execute(
                                 "INSERT INTO users (user_id, source, source_group, msg_id) VALUES (?1, 'comment', ?2, ?3)
                                  ON CONFLICT(user_id) DO UPDATE SET source = excluded.source, source_group = excluded.source_group, msg_id = excluded.msg_id",
                                 params![user_id, resolved.channel_id, reply.id],
-                            ).ok();
+                            ).map_err(|_| t("storage_write_failed"))?;
                         }
                         collected += 1;
                     }
@@ -1455,7 +1477,7 @@ fn parse_messages_senders(
     db: &std::sync::Mutex<rusqlite::Connection>,
     collected: &mut u32,
     source_group: i64,
-) -> (MessagesBatchResult, bool) {
+) -> Result<(MessagesBatchResult, bool), String> {
     let empty = (
         MessagesBatchResult {
             message_count: 0,
@@ -1466,13 +1488,13 @@ fn parse_messages_senders(
 
     let inner = match tl_gen::unwrap_rpc(data) {
         Ok(d) => d,
-        Err(_) => return empty,
+        Err(_) => return Ok(empty),
     };
 
     let mut cursor = Cursor::new(inner.as_slice());
     let resp = match tl_gen::TlMessagesMessages::deserialize(&mut cursor) {
         Ok(r) => r,
-        Err(_) => return empty,
+        Err(_) => return Ok(empty),
     };
 
     let (raw_messages, raw_users) = match resp {
@@ -1485,11 +1507,11 @@ fn parse_messages_senders(
         tl_gen::TlMessagesMessages::ChannelMessages {
             messages, users, ..
         } => (messages, users),
-        tl_gen::TlMessagesMessages::NotModified { .. } => return empty,
+        tl_gen::TlMessagesMessages::NotModified { .. } => return Ok(empty),
     };
 
     if raw_messages.is_empty() {
-        return empty;
+        return Ok(empty);
     }
 
     // build user lookup map from the users vector
@@ -1565,7 +1587,7 @@ fn parse_messages_senders(
                                     continue;
                                 }
 
-                                insert_user_from_msg(db, u, id, source_group);
+                                insert_user_from_msg(db, u, id, source_group)?;
                                 *collected += 1;
                             } else {
                                 // user not in users vector — insert minimal record
@@ -1574,7 +1596,7 @@ fn parse_messages_senders(
                                     "INSERT INTO users (user_id, source, source_group, msg_id) VALUES (?1, 'message', ?2, ?3)
                                      ON CONFLICT(user_id) DO UPDATE SET source = excluded.source, source_group = excluded.source_group, msg_id = excluded.msg_id",
                                     params![user_id, source_group, id],
-                                ).ok();
+                                ).map_err(|_| t("storage_write_failed"))?;
                                 *collected += 1;
                             }
                         }
@@ -1592,13 +1614,13 @@ fn parse_messages_senders(
         }
     }
 
-    (
+    Ok((
         MessagesBatchResult {
             message_count,
             last_msg_id,
         },
         reached_cutoff,
-    )
+    ))
 }
 
 struct UserFromMsg {
@@ -1630,7 +1652,7 @@ fn insert_user_from_msg(
     u: &UserFromMsg,
     msg_id: i32,
     source_group: i64,
-) {
+) -> Result<(), String> {
     let db = db.lock().unwrap();
     db.execute(
         "INSERT INTO users (user_id, access_hash, username, phone, first_name, last_name, is_bot, is_deleted, premium, source, source_group, msg_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'message', ?10, ?11)
@@ -1641,14 +1663,15 @@ fn insert_user_from_msg(
             u.bot as i32, u.deleted as i32, u.premium as i32,
             source_group, msg_id,
         ],
-    ).ok();
+    ).map_err(|_| t("storage_write_failed"))?;
+    Ok(())
 }
 
 fn insert_user_participant(
     db: &std::sync::Mutex<rusqlite::Connection>,
     u: &ParticipantUser,
     source_group: i64,
-) {
+) -> Result<(), String> {
     let db = db.lock().unwrap();
     db.execute(
         "INSERT INTO users (user_id, access_hash, username, phone, first_name, last_name, is_bot, is_admin, is_deleted, premium, status, source, source_group) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'participants', ?12)
@@ -1659,7 +1682,8 @@ fn insert_user_participant(
             u.is_bot as i32, u.is_admin as i32, u.is_deleted as i32, u.premium as i32,
             bucket_label(u.bucket), source_group,
         ],
-    ).ok();
+    ).map_err(|_| t("storage_write_failed"))?;
+    Ok(())
 }
 
 // ─── Shared utilities ──────────────────────────────────────────────────────
@@ -1834,8 +1858,7 @@ fn resolve_output_path(user_path: &str, channel_id: &i64) -> PathBuf {
             p.with_extension("db")
         };
     }
-    let base = crate::profile::root()
-        .join("parser");
+    let base = crate::profile::root().join("parser");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

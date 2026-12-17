@@ -75,7 +75,7 @@ struct CheckerEntry {
     is_session_file: bool,
 }
 
-pub async fn run_checker(tdata_paths: Vec<PathBuf>, options: CheckerOptions, app: AppHandle) {
+pub async fn run_checker(tdata_paths: Vec<PathBuf>, options: CheckerOptions, app: AppHandle, running: Arc<std::sync::atomic::AtomicBool>) -> crate::queue::TaskStatus {
     let emit = |msg: String| {
         let _ = app.emit("checker-log", msg);
     };
@@ -88,7 +88,7 @@ pub async fn run_checker(tdata_paths: Vec<PathBuf>, options: CheckerOptions, app
     if tdata_paths.is_empty() {
         emit(t("checker_no_accounts"));
         let _ = app.emit("checker-done", "0/0");
-        return;
+        return crate::queue::TaskStatus::Failed;
     }
 
     let proxy_list = Arc::new(proxy::ProxyList::load());
@@ -100,6 +100,7 @@ pub async fn run_checker(tdata_paths: Vec<PathBuf>, options: CheckerOptions, app
     // expand paths into entries
     let mut entries: Vec<CheckerEntry> = Vec::new();
     for tdata_path in &tdata_paths {
+        if !running.load(Ordering::Acquire) { break; }
         let is_session = tdata_path
             .extension()
             .map(|e| e == "session")
@@ -194,6 +195,8 @@ pub async fn run_checker(tdata_paths: Vec<PathBuf>, options: CheckerOptions, app
     let mut handles = Vec::new();
 
     for (i, entry) in entries.into_iter().enumerate() {
+        let running=running.clone();
+        if !running.load(Ordering::Acquire) { break; }
         let sem = sem.clone();
         let app = app.clone();
         let valid_count = valid_count.clone();
@@ -228,6 +231,7 @@ pub async fn run_checker(tdata_paths: Vec<PathBuf>, options: CheckerOptions, app
 
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.unwrap();
+            if !running.load(Ordering::Acquire) { return; }
             let emit_line = |msg: String| { let _ = app.emit("checker-log", msg); };
 
             emit_line(t_with("checker_checking_progress", &[("idx", &idx.to_string()), ("total", &total.to_string())]));
@@ -614,8 +618,9 @@ pub async fn run_checker(tdata_paths: Vec<PathBuf>, options: CheckerOptions, app
         }));
     }
 
+    let mut failures = 0;
     for h in handles {
-        let _ = h.await;
+        if h.await.is_err() { failures += 1; }
     }
 
     let v = valid_count.load(Ordering::Relaxed);
@@ -628,4 +633,5 @@ pub async fn run_checker(tdata_paths: Vec<PathBuf>, options: CheckerOptions, app
         ),
     );
     let _ = app.emit("checker-done", format!("{}/{}", v, inv));
+    crate::queue::TaskStatus::totals(v+inv, failures)
 }

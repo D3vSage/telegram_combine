@@ -38,21 +38,18 @@ fn persist_common_account(
     store_tdata_source: Option<&Path>,
 ) -> Result<String, String> {
     let id = uuid::Uuid::new_v4().to_string();
-    let written = storage
-        .session_json_dir()
-        .join(format!("{}.session", acc.source_name));
+    // Never use an imported name as a staging path in the live profile.
     let result = (|| {
+        let local = converter::CommonAccount {
+            source_name: id.clone(),
+            ..acc.clone()
+        };
         converter::write_account(
-            acc,
+            &local,
             &storage.session_json_dir(),
             converter::Format::Telethon,
         )
         .map_err(|e| format!("session write: {e}"))?;
-        let target = storage.session_path(&id);
-        if written != target {
-            fs::rename(&written, &target).map_err(|e| format!("rename session: {e}"))?;
-        }
-
         let mut json = default_json();
         json.user_id = acc.user_id;
         json.to_file(&storage.json_path(&id))?;
@@ -60,7 +57,7 @@ fn persist_common_account(
         // Preserve the original Desktop layout when importing tdata. For other
         // sources, generate a compatible tdata directory from the parsed session.
         if let Some(src) = store_tdata_source {
-            copy_dir_recursive(src, &storage.tdata_dir(&id))?;
+            crate::file_ops::copy_tree(src, &storage.tdata_dir(&id)).map_err(|e| e.to_string())?;
         } else {
             let tdata_acc = crate::converter::tdata::TDataAccount {
                 dc_id: acc.dc_id,
@@ -73,18 +70,21 @@ fn persist_common_account(
     })();
 
     if let Err(error) = result {
-        cleanup_partial_import(storage, &id, Some(&written));
+        cleanup_partial_import(storage, &id);
         return Err(error);
     }
     Ok(id)
 }
 
-fn cleanup_partial_import(storage: &AccountStorage, id: &str, extra_session: Option<&Path>) {
-    let _ = fs::remove_file(storage.session_path(id));
-    let _ = fs::remove_file(storage.json_path(id));
-    let _ = fs::remove_dir_all(storage.tdata_dir(id));
-    if let Some(path) = extra_session {
-        let _ = fs::remove_file(path);
+pub(crate) fn cleanup_partial_import(storage: &AccountStorage, id: &str) {
+    for result in [
+        fs::remove_file(storage.session_path(id)),
+        fs::remove_file(storage.json_path(id)),
+        fs::remove_dir_all(storage.tdata_dir(id)),
+    ] {
+        if result.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+            crate::persistence::warn("cleanup");
+        }
     }
 }
 
@@ -134,17 +134,24 @@ pub fn import_session(
         auth_key: acc.auth_key.clone(),
     };
     if let Err(error) = session.to_file(&storage.session_path(&id)) {
-        cleanup_partial_import(storage, &id, None);
+        cleanup_partial_import(storage, &id);
         return Err(error);
     }
 
     // handle json
     if let Some(jf) = json_file {
         if let Err(error) = fs::copy(jf, storage.json_path(&id)) {
-            cleanup_partial_import(storage, &id, None);
+            cleanup_partial_import(storage, &id);
             return Err(format!("failed to copy json: {error}"));
         }
-        if let Ok(mut json) = AccountJson::from_file(&storage.json_path(&id)) {
+        let mut json = match AccountJson::from_file(&storage.json_path(&id)) {
+            Ok(json) => json,
+            Err(_) => {
+                cleanup_partial_import(storage, &id);
+                return Err("invalid_json".into());
+            }
+        };
+        {
             let mut changed = false;
             if json.device.is_empty() || json.sdk.is_empty() || json.app_version.is_empty() {
                 let dev = super::devices::generate_random_device();
@@ -183,7 +190,7 @@ pub fn import_session(
             }
             if changed {
                 if let Err(error) = json.to_file(&storage.json_path(&id)) {
-                    cleanup_partial_import(storage, &id, None);
+                    cleanup_partial_import(storage, &id);
                     return Err(error);
                 }
             }
@@ -192,7 +199,7 @@ pub fn import_session(
         let mut json = default_json();
         json.user_id = acc.user_id;
         if let Err(error) = json.to_file(&storage.json_path(&id)) {
-            cleanup_partial_import(storage, &id, None);
+            cleanup_partial_import(storage, &id);
             return Err(error);
         }
     }
@@ -204,7 +211,8 @@ pub fn import_session(
         auth_key: acc.auth_key,
     };
     if let Err(e) = crate::converter::tdata::write_tdata(&storage.tdata_dir(&id), &tdata_account) {
-        dbg_log!("import_session: tdata generation failed (non-fatal): {}", e);
+        cleanup_partial_import(storage, &id);
+        return Err(format!("tdata write: {e}"));
     }
 
     Ok(id)
@@ -221,18 +229,22 @@ pub fn import_from_zip(
 
     let id = uuid::Uuid::new_v4().to_string();
     let temp_dir = std::env::temp_dir().join(format!("combine_import_{id}"));
-    fs::create_dir_all(&temp_dir).ok();
-
-    archive
-        .extract(&temp_dir)
-        .map_err(|e| format!("failed to extract zip: {e}"))?;
+    fs::create_dir(&temp_dir).map_err(|e| e.to_string())?;
+    if archive.extract(&temp_dir).is_err() {
+        if fs::remove_dir_all(&temp_dir).is_err() {
+            crate::persistence::warn("cleanup");
+        }
+        return Err("invalid_archive".into());
+    }
 
     let result = match format {
         ImportFormat::Tdata => import_tdata_from_dir(&temp_dir, storage),
         _ => import_session_from_dir(&temp_dir, format, storage),
     };
 
-    fs::remove_dir_all(&temp_dir).ok();
+    if fs::remove_dir_all(&temp_dir).is_err() {
+        crate::persistence::warn("cleanup");
+    }
     result
 }
 
@@ -309,8 +321,8 @@ pub fn import_tdata_archive(
         .map_err(|e| format!("failed to extract zip: {e}"));
     let results = extracted.map(|()| import_tdata_tree(&temp_dir, storage));
 
-    if let Err(e) = fs::remove_dir_all(&temp_dir) {
-        dbg_log!("import::import_tdata_archive cleanup failed: {}", e);
+    if fs::remove_dir_all(&temp_dir).is_err() {
+        crate::persistence::warn("cleanup");
     }
 
     results
@@ -399,21 +411,6 @@ fn walkdir(dir: &Path) -> Vec<PathBuf> {
     results
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("mkdir failed: {e}"))?;
-    for entry in fs::read_dir(src).map_err(|e| format!("readdir failed: {e}"))? {
-        let entry = entry.map_err(|e| format!("entry error: {e}"))?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
-            fs::copy(&src_path, &dst_path).map_err(|e| format!("copy failed: {e}"))?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,24 +418,44 @@ mod tests {
 
     #[test]
     fn imported_tdata_keeps_original_files_and_rolls_back_failed_copy() {
-        let root = std::env::temp_dir().join(format!("kastor-import-test-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("kastor-import-test-{}", uuid::Uuid::new_v4()));
         let storage = AccountStorage::new(&root.join("accounts"));
         let source = root.join("source-tdata");
         fs::create_dir(&source).unwrap();
         fs::write(source.join("key_datas"), b"original desktop data").unwrap();
         fs::write(source.join("custom-layout"), b"preserve me").unwrap();
         let account = converter::CommonAccount {
-            dc_id: 2, user_id: 123, auth_key: vec![7; 256],
+            dc_id: 2,
+            user_id: 123,
+            auth_key: vec![7; 256],
             source_name: uuid::Uuid::new_v4().to_string(),
         };
+        let existing = storage.session_path(&account.source_name);
+        fs::write(&existing, b"existing file").unwrap();
         let id = persist_common_account(&account, &storage, Some(&source)).unwrap();
-        assert_eq!(fs::read(storage.tdata_dir(&id).join("key_datas")).unwrap(), b"original desktop data");
-        assert_eq!(fs::read(storage.tdata_dir(&id).join("custom-layout")).unwrap(), b"preserve me");
+        assert_eq!(fs::read(&existing).unwrap(), b"existing file");
+        assert_eq!(
+            fs::read(storage.tdata_dir(&id).join("key_datas")).unwrap(),
+            b"original desktop data"
+        );
+        assert_eq!(
+            fs::read(storage.tdata_dir(&id).join("custom-layout")).unwrap(),
+            b"preserve me"
+        );
         let before = fs::read_dir(storage.session_json_dir()).unwrap().count();
-        assert!(persist_common_account(&account, &storage, Some(&root.join("missing-tdata"))).is_err());
-        assert_eq!(fs::read_dir(storage.session_json_dir()).unwrap().count(), before);
+        assert!(
+            persist_common_account(&account, &storage, Some(&root.join("missing-tdata"))).is_err()
+        );
+        assert_eq!(
+            fs::read_dir(storage.session_json_dir()).unwrap().count(),
+            before
+        );
         assert!(storage.session_path(&id).is_file());
-        assert_eq!(fs::read(source.join("key_datas")).unwrap(), b"original desktop data");
+        assert_eq!(
+            fs::read(source.join("key_datas")).unwrap(),
+            b"original desktop data"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
