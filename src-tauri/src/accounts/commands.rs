@@ -1,4 +1,6 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+
+mod roles;
 use std::path::PathBuf;
 
 use super::import::{self, ImportFormat};
@@ -954,7 +956,7 @@ fn scan_accounts(storage: &AccountStorage) -> Vec<StoredAccount> {
         Err(_) => return accounts,
     };
 
-    let roles = load_roles();
+    let roles = roles::read().assignments;
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -1055,15 +1057,8 @@ fn scan_accounts(storage: &AccountStorage) -> Vec<StoredAccount> {
     }
 
     // persist auto-created roles
-    if !auto_roles.is_empty() {
-        let mut data = load_roles_data();
-        for (acc_id, role_name) in &auto_roles {
-            if !data.roles.contains(role_name) {
-                data.roles.push(role_name.clone());
-            }
-            data.assignments.insert(acc_id.clone(), role_name.clone());
-        }
-        save_roles_data(&data);
+    if !auto_roles.is_empty() && roles::merge_imported(auto_roles).is_err() {
+        crate::persistence::warn("roles");
     }
 
     // also scan tdatas dir for unconverted accounts
@@ -1193,76 +1188,43 @@ fn chrono_now_iso() -> String {
     now.to_string()
 }
 
-// roles stored in a separate json file
-fn roles_path() -> PathBuf {
-    crate::profile::root().join("roles.json")
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct RolesData {
-    roles: Vec<String>,
-    assignments: std::collections::HashMap<String, String>,
-}
-
-fn load_roles_data() -> RolesData {
-    let path = roles_path();
-    if path.exists() {
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        serde_json::from_str(&content).unwrap_or_default()
-    } else {
-        RolesData::default()
-    }
-}
-
-fn save_roles_data(data: &RolesData) {
-    if crate::persistence::replace(&roles_path(), |file| {
-        serde_json::to_writer_pretty(file, data)?;
-        Ok(())
-    })
-    .is_err()
-    {
-        crate::persistence::warn("write");
-    }
-}
-
-fn load_roles() -> std::collections::HashMap<String, String> {
-    load_roles_data().assignments
-}
-
 #[tauri::command]
 pub async fn get_roles() -> Vec<String> {
-    load_roles_data().roles
+    roles::read().roles
 }
 
 #[tauri::command]
-pub async fn add_role(name: String) {
-    let mut data = load_roles_data();
-    if !data.roles.contains(&name) {
-        data.roles.push(name);
-        save_roles_data(&data);
-    }
-}
-
-#[tauri::command]
-pub async fn delete_role(name: String) {
-    let mut data = load_roles_data();
-    data.roles.retain(|r| r != &name);
-    data.assignments.retain(|_, v| v != &name);
-    save_roles_data(&data);
-}
-
-#[tauri::command]
-pub async fn assign_role(ids: Vec<String>, role: String) {
-    let mut data = load_roles_data();
-    for id in ids {
-        if role.is_empty() {
-            data.assignments.remove(&id);
-        } else {
-            data.assignments.insert(id, role.clone());
+pub async fn add_role(name: String) -> Result<(), String> {
+    roles::change(|data| {
+        if !data.roles.contains(&name) {
+            data.roles.push(name);
         }
-    }
-    save_roles_data(&data);
+    })
+}
+
+#[tauri::command]
+pub async fn delete_role(name: String) -> Result<(), String> {
+    roles::change(|data| {
+        data.roles.retain(|r| r != &name);
+        data.assignments.retain(|_, v| v != &name);
+    })?;
     invalidate_accounts_cache();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn assign_role(ids: Vec<String>, role: String) -> Result<(), String> {
+    roles::change(|data| {
+        for id in ids {
+            if role.is_empty() {
+                data.assignments.remove(&id);
+            } else {
+                data.assignments.insert(id, role.clone());
+            }
+        }
+    })?;
+    invalidate_accounts_cache();
+    Ok(())
 }
 
 // distribute proxies across accounts
@@ -1595,7 +1557,7 @@ mod import_tests {
     #[test]
     fn roles_keep_existing_json_shape_and_errors_hide_input() {
         let fixture = serde_json::json!({"roles":["team"],"assignments":{"item":"team"}});
-        let data: RolesData = serde_json::from_value(fixture.clone()).unwrap();
+        let data: roles::RolesData = serde_json::from_value(fixture.clone()).unwrap();
         assert_eq!(serde_json::to_value(data).unwrap(), fixture);
         for code in ["local_passcode", "invalid_json", "invalid_archive", "duplicate"] {
             assert_eq!(import_error(code), code);

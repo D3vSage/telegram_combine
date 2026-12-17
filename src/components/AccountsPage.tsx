@@ -369,34 +369,31 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
     });
   };
 
-  const assignRole = async (role: string) => {
-    if (IS_DEV) return;
-    await invoke("assign_role", { ids: Array.from(selected), role });
-    await refreshAccounts();
-    setRoleDropdownOpen(false);
+  const changeRole = async (command: string, args: Record<string, unknown>) => {
+    if (IS_DEV) return false;
+    try {
+      await invoke(command, args);
+      setRoles(await invoke<string[]>("get_roles"));
+      await refreshAccounts();
+      return true;
+    } catch {
+      toast.error(ru ? "Не удалось обновить роли. Проверьте roles.json и доступ к диску." : "Could not update roles. Check roles.json and disk access.");
+      return false;
+    }
   };
 
-  const removeRole = async () => {
-    if (IS_DEV) return;
-    await invoke("assign_role", { ids: Array.from(selected), role: "" });
-    await refreshAccounts();
-    setRoleDropdownOpen(false);
+  const assignRole = async (role: string) => {
+    if (await changeRole("assign_role", { ids: [...selected], role })) setRoleDropdownOpen(false);
   };
+  const removeRole = () => assignRole("");
 
   const addNewRole = async () => {
-    if (!newRoleName.trim() || IS_DEV) return;
-    await invoke("add_role", { name: newRoleName.trim() });
-    const updated = await invoke<string[]>("get_roles");
-    setRoles(updated);
-    setNewRoleName("");
+    const name = newRoleName.trim();
+    if (name && await changeRole("add_role", { name })) setNewRoleName("");
   };
 
   const deleteRole = async (role: string) => {
-    if (IS_DEV) return;
-    await invoke("delete_role", { name: role });
-    const updated = await invoke<string[]>("get_roles");
-    setRoles(updated);
-    if (roleFilter === role) setRoleFilter("all");
+    if (await changeRole("delete_role", { name: role }) && roleFilter === role) setRoleFilter("all");
   };
 
   const [conflicts, setConflicts] = useState<ConflictReview | null>(null);
