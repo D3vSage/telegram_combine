@@ -1,9 +1,11 @@
+import { subscriptions } from "@/lib/subscriptions";
 import { useState, useRef, useMemo, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FolderOpen, Play, Square, RefreshCw, AlertTriangle } from "lucide-react";
 import { ThreadInput } from "@/components/ThreadInput";
-import { useT } from "@/i18n";
+import { statusLabel } from "@/lib/taskState";
+import { useI18n, useT } from "@/i18n";
 
 type FormatKey = "telethon" | "pyrogram" | "tdata" | "tdata_zip" | "authkey";
 
@@ -17,6 +19,7 @@ const ALL_FORMATS: { key: FormatKey; label: string }[] = [
 
 export function ConverterPage() {
   const t = useT();
+  const ru = useI18n().locale === "ru";
   const [fromFormat, setFromFormat] = useState<FormatKey>("telethon");
   const [toFormat, setToFormat] = useState<FormatKey>("tdata");
   const [paths, setPaths] = useState<string[]>([]);
@@ -145,34 +148,30 @@ export function ConverterPage() {
     setStats({ ok: 0, err: 0 });
     addLog(`${t("converter.converting")} ${paths.length}: ${fromFormat} -> ${toFormat} (${threads} ${t("common.threads")})...`);
 
-    const unLog = await listen<string>("converter-log", (e) => addLog(e.payload));
-    const unStats = await listen<string>("converter-stats", (e) => {
-      if (e.payload === "ok") setStats((s) => ({ ...s, ok: s.ok + 1 }));
-      else setStats((s) => ({ ...s, err: s.err + 1 }));
-    });
-    const unDone = await listen<string>("converter-done", () => {
-      setRunning(false);
-      unLog();
-      unStats();
-      unDone();
-    });
-
+    const events = subscriptions();
     try {
+      await events.add(listen<string>("converter-log", (e) => addLog(e.payload)));
+      await events.add(listen<string>("converter-stats", (e) => {
+        if (e.payload === "ok") setStats((s) => ({ ...s, ok: s.ok + 1 }));
+        else setStats((s) => ({ ...s, err: s.err + 1 }));
+      }));
+      await events.add(listen<string>("converter-done", () => {
+        setRunning(false);
+        events.close();
+      }));
       await invoke("converter_start", {
         paths, fromFormat, toFormat, outputDir: outPath, addToPanel, threads,
       });
     } catch (error) {
       setRunning(false);
-      unLog();
-      unStats();
-      unDone();
+      events.close();
       addLog(error === "Task cancelled" ? t("common.stoppedByUser") : t("common.error"));
     }
   };
 
   const handleStop = async () => {
-    addLog(t("common.stoppedByUser"));
-    await invoke("converter_stop").catch(() => {});
+    const accepted = await invoke<boolean>("stop_task", { taskId: "converter" }).catch(() => false);
+    addLog(accepted ? statusLabel("Stopping", ru, t) : t("common.error"));
   };
 
   const handleLoadAuthKeyTxt = async () => {

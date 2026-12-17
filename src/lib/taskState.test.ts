@@ -1,3 +1,4 @@
+import { subscriptions } from "./subscriptions.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { findTask, isActive, recentTasks, statusLabel } from "./taskState.ts";
@@ -26,4 +27,15 @@ test("storage diagnostics are bilingual and hide untrusted error data", () => {
     assert.ok(!storageMessage(kind, true).includes("private-input"));
     assert.ok(!storageMessage(kind, false).includes("private-input"));
   }
+});
+
+test("a failed subscription disposes earlier listeners and late completions once", async () => {
+  const events = subscriptions();
+  const calls: string[] = [];
+  await events.add(Promise.resolve(() => { throw new Error("already closed"); }));
+  await events.add(Promise.resolve(() => { calls.push("first"); }));
+  await assert.rejects(events.add(Promise.reject(new Error("offline"))));
+  await events.add(Promise.resolve(() => { calls.push("late"); }));
+  events.close();
+  assert.deepEqual(calls, ["first", "late"]);
 });
