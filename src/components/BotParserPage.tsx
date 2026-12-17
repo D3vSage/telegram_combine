@@ -1,3 +1,4 @@
+import { useTaskStop } from "@/lib/useTaskStop";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -24,12 +25,11 @@ export function BotParserPage() {
     maxFloodWait: 0,
   });
   const [running, setRunning] = useState(false);
-  const [taskId, setTaskId] = useState<string | null>(null);
+  const { handleStop, setTaskId } = useTaskStop(running, setRunning);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [logs, setLogs] = useState<string[]>([]);
   const [stats, setStats] = useState({ done: 0, errors: 0, inProgress: 0 });
   const logsRef = useRef<HTMLDivElement>(null);
-  const stopRequestedRef = useRef(false);
 
   useEffect(() => {
     if (IS_DEV) return;
@@ -46,7 +46,6 @@ export function BotParserPage() {
       if (msg === "__FINISHED__") {
         setRunning(false);
         setTaskId(null);
-        stopRequestedRef.current = false;
         setStats((s) => ({ ...s, inProgress: 0 }));
         return;
       }
@@ -55,7 +54,6 @@ export function BotParserPage() {
       if (msg === t("common.done") || msg === "Done") {
         setRunning(false);
         setTaskId(null);
-        stopRequestedRef.current = false;
         setStats((s) => ({ ...s, inProgress: 0 }));
       }
     });
@@ -90,7 +88,6 @@ export function BotParserPage() {
     setStats({ done: 0, errors: 0, inProgress: ids.length });
     setRunning(true);
     setTaskId(null);
-    stopRequestedRef.current = false;
     try {
       const tid = await invoke<string>("bot_parser_start", {
         ids,
@@ -101,28 +98,14 @@ export function BotParserPage() {
           maxFloodWait: Number(config.maxFloodWait) || 0,
         },
       });
-      if (stopRequestedRef.current) {
-        await invoke("bot_parser_stop", { taskId: tid }).catch(() => {});
-        setTaskId(null);
-      } else {
-        setTaskId(tid);
-      }
+      setTaskId(tid);
     } catch (e: any) {
       setLogs((prev) => [...prev, `${t("common.error")}: ${e}`]);
       setRunning(false);
       setStats((s) => ({ ...s, inProgress: 0 }));
-      stopRequestedRef.current = false;
     }
   };
 
-  const handleStop = async () => {
-    stopRequestedRef.current = true;
-    if (!IS_DEV && taskId) await invoke("bot_parser_stop", { taskId }).catch(() => {});
-    setRunning(false);
-    setTaskId(null);
-    setStats((s) => ({ ...s, inProgress: 0 }));
-    setLogs((prev) => [...prev, t("common.stoppedByUser")]);
-  };
 
   return (
     <div className="space-y-6">

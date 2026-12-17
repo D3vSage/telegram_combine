@@ -1,3 +1,4 @@
+import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -54,7 +55,7 @@ export function InterceptorPage() {
   const t = useT();
   const [config, setConfig] = useState<InterceptorConfig>(loadSavedConfig);
   const [running, setRunning] = useState(false);
-  const [taskId, setTaskId] = useState<string | null>(null);
+  const { handleStop, setTaskId } = useTaskStop(running, setRunning);
   const [logs, setLogs] = useState<string[]>([]);
   const [stats, setStats] = useState({ intercepted: 0, forwarded: 0, errors: 0 });
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -157,11 +158,6 @@ export function InterceptorPage() {
     }
   };
 
-  const handleStop = async () => {
-    if (!IS_DEV && taskId) await invoke("interceptor_stop", { taskId }).catch(() => {});
-    setRunning(false);
-    setLogs((prev) => [...prev, t("common.stoppedByUser")]);
-  };
 
   const handleAdminSelected = (ids: string[]) => {
     if (ids.length > 0) set("adminAccountId", ids[0]);

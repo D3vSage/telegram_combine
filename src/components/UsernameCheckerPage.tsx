@@ -1,3 +1,4 @@
+import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -17,7 +18,7 @@ export function UsernameCheckerPage() {
   const t = useT();
   const [config, setConfig] = useState<Config>({ inputPath: "", outputPath: "", autoClaim: false });
   const [running, setRunning] = useState(false);
-  const [taskId, setTaskId] = useState<string | null>(null);
+  const { handleStop, setTaskId } = useTaskStop(running, setRunning);
   const [logs, setLogs] = useState<string[]>([]);
   const [stats, setStats] = useState({ free: 0, taken: 0, fragment: 0 });
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -104,11 +105,6 @@ export function UsernameCheckerPage() {
     }
   };
 
-  const handleStop = async () => {
-    if (!IS_DEV && taskId) await invoke("username_checker_stop", { taskId }).catch(() => {});
-    setRunning(false);
-    setLogs((prev) => [...prev, t("common.stoppedByUser")]);
-  };
 
   return (
     <div className="space-y-6">

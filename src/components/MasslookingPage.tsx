@@ -1,3 +1,4 @@
+import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -60,7 +61,7 @@ export function MasslookingPage() {
   const t = useT();
   const [config, setConfig] = useState<MasslookingConfig>(loadSavedConfig);
   const [running, setRunning] = useState(false);
-  const [taskId, setTaskId] = useState<string | null>(null);
+  const { handleStop, setTaskId } = useTaskStop(running, setRunning);
   const [logs, setLogs] = useState<string[]>([]);
   const [stats, setStats] = useState({ viewed: 0, reacted: 0, replied: 0, errors: 0 });
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -139,10 +140,6 @@ export function MasslookingPage() {
     } catch (e: any) { setLogs((prev) => [...prev, `${t("common.error")}: ${e}`]); setRunning(false); }
   };
 
-  const handleStop = async () => {
-    if (!IS_DEV && taskId) await invoke("masslooking_stop", { taskId }).catch(() => {});
-    setRunning(false); setLogs((prev) => [...prev, t("common.stoppedByUser")]);
-  };
 
   return (
     <div className="space-y-6">

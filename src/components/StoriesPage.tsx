@@ -1,3 +1,4 @@
+import { useTaskStop } from "@/lib/useTaskStop";
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -81,7 +82,7 @@ export function StoriesPage() {
   const t = useT();
   const [config, setConfig] = useState<StoriesConfig>(loadSavedConfig);
   const [running, setRunning] = useState(false);
-  const [taskId, setTaskId] = useState<string | null>(null);
+  const { handleStop, setTaskId } = useTaskStop(running, setRunning);
   const [logs, setLogs] = useState<string[]>([]);
   const [stats, setStats] = useState({ done: 0, errors: 0, inProgress: 0 });
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -207,11 +208,6 @@ export function StoriesPage() {
     }
   };
 
-  const handleStop = async () => {
-    if (!IS_DEV && taskId) await invoke("stories_stop", { taskId }).catch(() => {});
-    setRunning(false);
-    setLogs((prev) => [...prev, t("common.stoppedByUser")]);
-  };
 
   // calculate how many tags fit per story
 
