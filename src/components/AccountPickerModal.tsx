@@ -1,3 +1,4 @@
+import { ResolveSelection, type ConflictReview } from "@/components/accounts/ResolveSelection";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Search, ChevronDown, Tag, Filter } from "lucide-react";
@@ -67,7 +68,7 @@ export function AccountPickerModal({ open, onClose, onSelect, title }: AccountPi
   const [accounts, setAccounts] = useState<AccountData[]>([]);
   const [roles, setRoles] = useState<string[]>([]);
   const ru = useI18n().locale === "ru";
-  const [conflicts, setConflicts] = useState<string[][]>([]);
+  const [conflicts, setConflicts] = useState<ConflictReview | null>(null);
   const [checking, setChecking] = useState(false);
   const choiceVersion = useRef(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -108,7 +109,7 @@ export function AccountPickerModal({ open, onClose, onSelect, title }: AccountPi
     }, 1200);
   };
 
-  useEffect(() => { choiceVersion.current++; setConflicts([]); }, [open, selected]);
+  useEffect(() => { choiceVersion.current++; setConflicts(null); }, [open, selected]);
   const IS_DEV = !("__TAURI_INTERNALS__" in window);
 
   useEffect(() => {
@@ -404,12 +405,9 @@ export function AccountPickerModal({ open, onClose, onSelect, title }: AccountPi
           </table>
         </div>
 
-        {conflicts.length > 0 && <div className="max-h-36 overflow-auto border-t px-6 py-3 text-xs" role="alert">
-          <p>{ru ? "Совпадения. Нажмите на лишние записи, чтобы снять выбор." : "Matches. Click extra entries to deselect them."}</p>
-          {conflicts.map((group,i) => <div key={i} className="mt-2 flex flex-wrap gap-2">
-            {group.map(id => <button key={id} onClick={() => toggleOne(id)} className="rounded border px-2 py-1">{id} ×</button>)}
-          </div>)}
-        </div>}
+        {conflicts && <ResolveSelection review={conflicts} accounts={accounts}
+          onCancel={() => setConflicts(null)}
+          onApply={next => { setSelected(next); setConflicts(null); }} />}
         {/* footer */}
         <div className="px-6 py-4 border-t border-border flex items-center justify-between">
           <span className="text-sm text-muted-foreground">
@@ -451,7 +449,7 @@ export function AccountPickerModal({ open, onClose, onSelect, title }: AccountPi
                 const groups = await selectionConflicts(ids, ru);
                 setChecking(false);
                 if (!groups || version !== choiceVersion.current) return;
-                setConflicts(groups);
+                if (groups.length) setConflicts({ ids, groups });
                 if (groups.length === 0) { onSelect(ids); onClose(); }
               }}
               disabled={checking || selected.size === 0}

@@ -187,3 +187,29 @@ pub fn patch_settings(patch: serde_json::Value) -> Result<(), String> {
     }
     current.save()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_settings_recover_and_invalid_copies_are_not_overwritten_on_read() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let backup = dir.join("settings.json.bak");
+        std::fs::write(&path, r#"{"checker_threads":7}"#).unwrap();
+        let read = || crate::persistence::load::<AppSettings>(&path, "settings");
+        let old = read().unwrap();
+        assert_eq!(old.checker_threads, 7);
+        assert_eq!(old.account_threads, 5);
+        crate::persistence::save(&path, &AppSettings::default(), "settings").unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(read().unwrap().checker_threads, 7);
+        std::fs::write(&path, b"{").unwrap();
+        std::fs::write(&backup, b"[").unwrap();
+        assert!(read().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"[");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -103,7 +103,10 @@ impl AccountJson {
         let content = serde_json::to_string_pretty(self).map_err(|e| {
             crate::i18n::t_with("session_serialize_error", &[("error", &e.to_string())])
         })?;
-        crate::persistence::replace(path,|file| std::io::Write::write_all(file,content.as_bytes())).map_err(|e| {
+        crate::persistence::replace(path, |file| {
+            std::io::Write::write_all(file, content.as_bytes())
+        })
+        .map_err(|e| {
             crate::i18n::t_with("session_write_json_error", &[("error", &e.to_string())])
         })?;
         super::commands::invalidate_accounts_cache();
@@ -123,8 +126,11 @@ mod tests {
     fn email_metadata_is_backward_compatible_and_roundtrips_credentials() {
         let legacy: AccountJson = serde_json::from_str("{}").unwrap();
         assert!(legacy.authkey.is_empty() && legacy.mail.is_empty() && legacy.mail2fa.is_empty());
-        let nullable: AccountJson = serde_json::from_str(r#"{"authkey":null,"mail":null,"mail2fa":null}"#).unwrap();
-        assert!(nullable.authkey.is_empty() && nullable.mail.is_empty() && nullable.mail2fa.is_empty());
+        let nullable: AccountJson =
+            serde_json::from_str(r#"{"authkey":null,"mail":null,"mail2fa":null}"#).unwrap();
+        assert!(
+            nullable.authkey.is_empty() && nullable.mail.is_empty() && nullable.mail2fa.is_empty()
+        );
         let json = AccountJson {
             mail: "login@example.test:dummy:password".into(),
             mail2fa: "recovery@example.test:dummy".into(),

@@ -39,7 +39,9 @@ pub fn checker_cancel_prepare(state: tauri::State<'_, Preparation>) {
 
 #[tauri::command]
 pub async fn checker_release(state: tauri::State<'_, Preparation>) -> Result<(), String> {
-    state.releasing.store(true, Ordering::Release);
+    if state.releasing.swap(true, Ordering::AcqRel) {
+        return Err("Cleanup in progress".into());
+    }
     let workspace = state.results.lock().unwrap().take();
     let result = tokio::task::spawn_blocking(move || drop(workspace)).await;
     state.releasing.store(false, Ordering::Release);
@@ -57,7 +59,10 @@ pub async fn checker_start(
     let wake = Arc::new(tokio::sync::Notify::new());
     {
         let mut token = state.cancel.lock().unwrap();
-        if token.is_some() || state.results.lock().unwrap().is_some() {
+        if state.releasing.load(Ordering::Acquire)
+            || token.is_some()
+            || state.results.lock().unwrap().is_some()
+        {
             return Err("Close existing results first".into());
         }
         *token = Some((flag.clone(), wake.clone()));

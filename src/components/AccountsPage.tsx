@@ -1,3 +1,4 @@
+import { ResolveSelection, type ConflictReview } from "@/components/accounts/ResolveSelection";
 import { indexAccounts, searchTerm, retainSelection } from "@/lib/accountSearch";
 import { selectionConflicts } from "@/lib/selection";
 import { useI18n } from "@/i18n";
@@ -398,59 +399,37 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
     if (roleFilter === role) setRoleFilter("all");
   };
 
+  const [conflicts, setConflicts] = useState<ConflictReview | null>(null);
   const allowBatch = async (ids: string[]) => {
     const groups = await selectionConflicts(ids, ru);
     if (!groups) return false;
     if (!groups.length) return true;
-    setSelected(new Set(ids));
-    await inspect();
+    setConflicts({ ids, groups });
     return false;
   };
 
-  const handleValidate = async () => {
-    if (IS_DEV) return;
-
-    // check if allow_no_proxy is disabled and accounts have no proxy
-    const settings = await invoke<{ allow_no_proxy: boolean }>("get_settings").catch(() => ({ allow_no_proxy: false }));
-    if (!settings.allow_no_proxy) {
-      const ids = Array.from(selected);
-      const allHaveProxy = await invoke<boolean>("check_accounts_have_proxy", { ids });
-      if (!allHaveProxy) {
+  const startingValidation = useRef(false);
+  const startValidation = async (ids: string[]) => {
+    if (IS_DEV || !ids.length || validating || startingValidation.current) return;
+    startingValidation.current = true;
+    try {
+      if (!await allowBatch(ids)) return;
+      const settings = await invoke<{ allow_no_proxy: boolean }>("get_settings");
+      if (!settings.allow_no_proxy && !await invoke<boolean>("check_accounts_have_proxy", { ids })) {
+        setPendingValidateIds(ids);
         setNoProxyWarning(true);
         return;
       }
+      await invoke("enqueue_validate", { ids, checkRestrictions, check2fa, checkAging: true, threads: validateThreads });
+      setValidatingIds(new Set(ids));
+      setValidating(true);
+      setSelected(new Set());
+      await refreshAccounts();
+    } catch {
+      toast.error(ru ? "Не удалось запустить проверку. Проверьте очередь задач." : "Could not start validation. Check the task queue.");
+    } finally {
+      startingValidation.current = false;
     }
-
-    const ids = Array.from(selected);
-    if (!await allowBatch(ids)) return;
-    setValidatingIds(new Set(ids));
-    setValidating(true);
-    setSelected(new Set());
-    await invoke("enqueue_validate", { ids, checkRestrictions, check2fa, checkAging: true, threads: validateThreads });
-    await refreshAccounts();
-  };
-
-  const handleValidateAll = async () => {
-    if (IS_DEV) return;
-
-    const ids = accounts.map((a) => a.id);
-    if (ids.length === 0) return;
-
-    const settings = await invoke<{ allow_no_proxy: boolean }>("get_settings").catch(() => ({ allow_no_proxy: false }));
-    if (!settings.allow_no_proxy) {
-      const allHaveProxy = await invoke<boolean>("check_accounts_have_proxy", { ids });
-      if (!allHaveProxy) {
-        setNoProxyWarning(true);
-        return;
-      }
-    }
-
-    if (!await allowBatch(ids)) return;
-    setValidatingIds(new Set(ids));
-    setValidating(true);
-    setSelected(new Set());
-    await invoke("enqueue_validate", { ids, checkRestrictions, check2fa, checkAging: true, threads: validateThreads });
-    await refreshAccounts();
   };
 
   const handleReauth = async () => {
@@ -652,6 +631,9 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
 
   return (
     <div className="space-y-6">
+      {conflicts && <ResolveSelection review={conflicts} accounts={accounts}
+          onCancel={() => setConflicts(null)}
+          onApply={next => { setSelected(next); setConflicts(null); }} />}
       {/* stat cards */}
       <div className="grid grid-cols-3 gap-4">
         <StatBlock icon={Users} label={t("accounts.allAccounts")} value={stats.total} active />
@@ -791,7 +773,7 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
                   />
                 </div>
                 <button
-                  onClick={() => { setValidateDropdownOpen(false); handleValidate(); }}
+                  onClick={() => { setValidateDropdownOpen(false); void startValidation([...selected]); }}
                   disabled={validating}
                   className="w-full rounded-md bg-primary/10 border border-primary/30 px-3 py-1.5 text-sm font-medium text-primary hover:bg-primary/20 transition disabled:opacity-50"
                 >
@@ -914,7 +896,7 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
                     />
                   </div>
                   <button
-                    onClick={() => { setValidateAllDropdownOpen(false); handleValidateAll(); }}
+                    onClick={() => { setValidateAllDropdownOpen(false); void startValidation(accounts.map(a => a.id)); }}
                     disabled={validating}
                     className="w-full rounded-md bg-primary/10 border border-primary/30 px-3 py-1.5 text-sm font-medium text-primary hover:bg-primary/20 transition disabled:opacity-50"
                   >
@@ -1268,7 +1250,7 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
                 {t("common.ok")}
               </button>
               <button
-                onClick={() => { setNoProxyWarning(false); setPendingValidateAfterDistribute(true); setPendingValidateIds(Array.from(selected)); setProxyDistributeOpen(true); }}
+                onClick={() => { setNoProxyWarning(false); setPendingValidateAfterDistribute(true); setProxyDistributeOpen(true); }}
                 className="flex-1 rounded-md border border-primary/50 bg-primary/10 px-3 py-2 text-sm text-primary font-medium hover:bg-primary/20 transition"
               >
                 {t("accounts.distributeBtn")}
@@ -1299,20 +1281,14 @@ export function AccountsPage({ active = true }: { active?: boolean }) {
       )}
       {proxyDistributeOpen && (
         <ProxyDistributeDialog
-          onClose={() => setProxyDistributeOpen(false)}
+          onClose={() => { setProxyDistributeOpen(false); setPendingValidateAfterDistribute(false); }}
           onDone={async () => {
             await refreshAccounts();
             if (pendingValidateAfterDistribute) {
               setPendingValidateAfterDistribute(false);
-              const ids = pendingValidateIds.length > 0 ? pendingValidateIds : accounts.map(a => a.id);
+              const ids = pendingValidateIds;
               setPendingValidateIds([]);
-              if (ids.length > 0 && !IS_DEV && await allowBatch(ids)) {
-                setValidating(true);
-                setValidatingIds(new Set(ids));
-                setSelected(new Set());
-                await invoke("enqueue_validate", { ids, checkRestrictions, check2fa, checkAging: true, threads: validateThreads });
-                await refreshAccounts();
-              }
+              await startValidation(ids);
             }
           }}
         />

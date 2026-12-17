@@ -86,12 +86,14 @@ pub async fn enqueue_validate(
 
     {
         let mut s = state.lock().unwrap();
+        let mut occupied: std::collections::HashSet<_> = s.validating_ids.iter().collect();
+        if ids.is_empty() || ids.iter().any(|id| !occupied.insert(id)) {
+            return Err("Empty or overlapping validation".into());
+        }
         for id in &ids {
             s.validation_errors.remove(id);
-            if !s.validating_ids.contains(id) {
-                s.validating_ids.push(id.clone());
-            }
         }
+        s.validating_ids.extend(ids.iter().cloned());
     }
 
     // Pending IDs are in memory. Persisting "checking" before admission leaves

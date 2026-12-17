@@ -14,3 +14,10 @@ export function retainSelection(previous: Set<string>, rows: { id: string }[]) {
   const next = new Set([...previous].filter(id => available.has(id)));
   return next.size === previous.size ? previous : next;
 }
+
+export function hasSelectionConflict(groups: string[][], selected: Set<string>) {
+  return groups.some(group => {
+    let count = 0;
+    return group.some(id => selected.has(id) && ++count > 1);
+  });
+}

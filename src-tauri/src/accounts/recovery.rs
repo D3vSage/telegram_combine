@@ -84,7 +84,11 @@ fn conflicts(store: &AccountStorage, ids: Vec<String>) -> io::Result<Vec<Vec<Str
     let mut users = BTreeMap::new();
     for id in ids {
         safe_id(&id)?;
-        if let Ok(session) = TelethonSession::from_file(&store.session_path(&id)) {
+        let path = store.session_path(&id);
+        if path.try_exists()? {
+            plain(&path)?;
+        }
+        if let Ok(session) = TelethonSession::from_file(&path) {
             if !session.auth_key.is_empty() {
                 keys.entry(session.auth_key)
                     .or_insert_with(Vec::new)
